@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>反応 | Fブログ 管理</title>
+  <link rel="stylesheet" href="/admin/style.css">
+  <script src="/admin/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">本文へ移動</a>
+  <aside class="sidebar">
+    <a class="brand" href="/admin"><span class="brand-mark" aria-hidden="true">F</span><span>Fブログ<small>管理画面</small></span></a>
+    <nav aria-label="管理画面">
+      <a href="/admin" data-view="activities" aria-current="page">反応</a>
+      <a href="/admin?view=followers" data-view="followers">フォロワー</a>
+    </nav>
+    <p class="sidebar-note">ブログに届いた反応と<br>フォロワーを確認できます。</p>
+    <a class="public-link" href="/" target="_blank" rel="noopener noreferrer">公開サイトを開く ↗</a>
+  </aside>
+  <main id="main" tabindex="-1">
+    <header class="page-header">
+      <div><p class="eyebrow">F BLOG / ADMIN</p><h1 id="page-title">反応</h1><p id="page-description">記事に届いたコメントとリアクション。</p></div>
+      <button id="refresh" type="button">再読み込み</button>
+    </header>
+    <noscript><p class="notice">この画面の一覧表示にはJavaScriptが必要です。</p></noscript>
+    <section class="filters" aria-label="絞り込み">
+      <div id="kind-filters" class="segmented" role="group" aria-label="反応の種類">
+        <button type="button" data-kind="" aria-pressed="true">すべて</button>
+        <button type="button" data-kind="comment" aria-pressed="false">コメント</button>
+        <button type="button" data-kind="reaction" aria-pressed="false">リアクション</button>
+      </div>
+      <form id="filter-form">
+        <label id="article-field">記事<input id="article" name="article" list="articles" placeholder="タイトルで候補を探す / 記事パス" autocomplete="off"><datalist id="articles"></datalist></label>
+        <label id="author-field" hidden>著者<select id="author" name="author"><option value="">すべての著者</option></select></label>
+        <label id="search-field" hidden>アカウント<input id="search" name="search" type="search" placeholder="アカウントURLを検索"></label>
+        <label id="domain-field" hidden>ドメイン<input id="domain" name="domain" placeholder="social.example"></label>
+        <div class="filter-actions"><button type="submit" class="primary">絞り込む</button><button id="clear" type="button" class="quiet">解除</button></div>
+      </form>
+      <div id="selected-article" class="selected-article" hidden></div>
+      <div id="reaction-filters" class="reaction-filters" aria-label="リアクションの種類" hidden></div>
+    </section>
+    <div class="list-meta"><p id="summary" aria-live="polite">読み込み中…</p><p id="updated"></p></div>
+    <p id="catalog-warning" class="notice" hidden>記事・著者名を取得できませんでした。記事パスとアカウントURLで表示します。</p>
+    <p id="history-warning" class="notice" hidden>過去データの取り込みが未完了です。一覧と件数は取り込み済みの範囲です。</p>
+    <div id="error" class="error" role="alert" hidden></div>
+    <div class="reading-layout">
+      <section id="results" aria-label="一覧" aria-busy="true"></section>
+      <aside id="detail" class="detail" aria-label="反応の詳細" hidden></aside>
+    </div>
+    <nav class="pagination" aria-label="ページ送り"><button id="first-page" type="button" hidden>先頭に戻る</button><button id="next-page" type="button" hidden>次のページ</button></nav>
+    <footer>このブログが受信・保存した情報を表示しています。外部サーバーの現在の表示とは異なる場合があります。</footer>
+  </main>
+</body>
+</html>

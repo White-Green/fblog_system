@@ -40,6 +40,8 @@ struct WorkerState {
     db: std::sync::Arc<worker::d1::D1Database>,
 }
 
+mod admin_data;
+
 impl WorkerState {
     fn assets(&self) -> worker::Fetcher {
         self.env.assets("ASSETS").unwrap()
@@ -131,6 +133,8 @@ impl ArticleProvider for WorkerState {
             return;
         }
 
+        self.index_saved_activity("comment", &path).await;
+
         // Increment the comment count in D1
         match worker::query!(
             self.db.as_ref(),
@@ -203,6 +207,8 @@ impl ArticleProvider for WorkerState {
         }
 
         // Increment the reaction count in D1
+        self.index_saved_activity("reaction", &path).await;
+
         match worker::query!(
             self.db.as_ref(),
             "INSERT INTO reactions (slug, count) VALUES (?1, 1)\
@@ -460,7 +466,7 @@ compile_error!("activitypub, preview, and test features are mutually exclusive")
 async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> worker::Result<http::Response<Body>> {
     let state = setup_worker_state(&env)?;
     let auth_state = state.clone();
-    let admin = admin_router().layer(middleware::from_fn(move |req, next| {
+    let admin = admin_router(state.clone()).layer(middleware::from_fn(move |req, next| {
         let auth_state = auth_state.clone();
         async move { admin_access::require_admin_access(auth_state, req, next).await }
     }));
@@ -506,13 +512,21 @@ async fn fetch(_req: HttpRequest, _env: Env, _ctx: Context) -> worker::Result<ht
 
 #[cfg(feature = "activitypub")]
 #[event(queue)]
-async fn queue_event(batch: worker::MessageBatch<QueueData>, env: Env, _ctx: Context) -> worker::Result<()> {
+async fn queue_event(batch: worker::MessageBatch<admin_data::WorkerMessage>, env: Env, _ctx: Context) -> worker::Result<()> {
     let state = setup_worker_state(&env)?;
     for message in batch.messages()? {
-        let data = message.body().clone();
-        match process_queue(&state, data).await {
-            ProcessQueueResult::Finished => message.ack(),
-            ProcessQueueResult::Retry => message.retry(),
+        match message.body().clone() {
+            admin_data::WorkerMessage::Activity(data) => match process_queue(&state, data).await {
+                ProcessQueueResult::Finished => message.ack(),
+                ProcessQueueResult::Retry => message.retry(),
+            },
+            admin_data::WorkerMessage::Admin(job) => match state.process_admin_job(job).await {
+                Ok(()) => message.ack(),
+                Err(error) => {
+                    tracing::error!(?error, "admin indexing job failed");
+                    message.retry();
+                }
+            },
         }
     }
     Ok(())

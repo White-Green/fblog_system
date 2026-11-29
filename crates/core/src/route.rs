@@ -24,9 +24,17 @@ where
         .with_state(state)
 }
 
-pub fn admin_router<S>() -> Router<S>
+pub fn admin_router<E, S>(state: E) -> Router<S>
 where
+    E: crate::admin::AdminProvider + Send + Sync + Clone + 'static,
     S: Send + Sync + Clone + 'static,
 {
-    Router::new().route("/", get(admin::admin_get))
+    Router::<E>::new()
+        .route("/", get(admin::admin_get))
+        .route("/style.css", get(admin::stylesheet))
+        .route("/app.js", get(admin::javascript))
+        .route("/api/activities", get(admin::activities::<E>))
+        .route("/api/followers", get(admin::followers::<E>))
+        .route("/api/catalog", get(admin::catalog::<E>))
+        .with_state(state)
 }

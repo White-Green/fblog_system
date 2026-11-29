@@ -9,6 +9,88 @@ pub async fn run_all_tests(state: WorkerState) {
     test_article_provider_methods(&state).await;
     test_user_provider_methods(&state).await;
     test_reaction_methods(&state).await;
+    test_admin_read_model(&state).await;
+}
+
+async fn test_admin_read_model(state: &WorkerState) {
+    use crate::admin_data::AdminJob;
+    use fblog_system_core::admin::{AdminProvider, AdminQuery};
+    use fblog_system_core::traits::ArticleNewComment;
+
+    for _ in 0..2 {
+        state
+            .add_comment(
+                "article1",
+                ArticleNewComment {
+                    id: "https://admin.test/comments/1".into(),
+                    author_id: "https://admin.test/users/alice".into(),
+                    created_at: state.timestamp_now(),
+                    proceed_at: state.timestamp_now(),
+                    content: "<p>Read-only comment</p>".into(),
+                    raw: "{}".into(),
+                },
+            )
+            .await;
+    }
+    let query = AdminQuery {
+        article: "article1".into(),
+        ..Default::default()
+    };
+    let page = state.admin_activities(query.clone()).await.unwrap();
+    // The preceding test deliberately leaves a public counter of zero, but one active reaction.
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items.iter().filter(|item| item.kind == "comment").count(), 1);
+    assert_eq!(page.reactions.len(), 1);
+    assert!(!page.history_complete);
+    assert!(page.items.iter().all(|item| !item.unavailable));
+    state.remove_reaction_by("article1", "https://actor2.test/users/actor2").await;
+    assert_eq!(state.admin_activities(query.clone()).await.unwrap().total, 1);
+
+    for author in ["user1", "user2", "user1"] {
+        state
+            .add_follower(author, "https://admin.test/users/alice", "https://admin.test/inbox", "admin-follow")
+            .await;
+    }
+    let followers = state
+        .admin_followers(AdminQuery {
+            search: "admin.test".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(followers.total, 1);
+    assert_eq!(followers.items[0].authors, ["user1", "user2"]);
+    let first = state.admin_followers(AdminQuery::default()).await.unwrap();
+    assert_eq!(first.items.len(), 20);
+    let second = state
+        .admin_followers(AdminQuery {
+            cursor: first.next_cursor,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        second
+            .items
+            .iter()
+            .all(|row| first.items.iter().all(|earlier| row.actor != earlier.actor))
+    );
+
+    for kind in ["comment", "reaction"] {
+        state
+            .process_admin_job(AdminJob::Backfill {
+                kind: kind.into(),
+                cursor: None,
+                skipped: 0,
+            })
+            .await
+            .unwrap();
+    }
+    assert!(state.admin_activities(query.clone()).await.unwrap().history_complete);
+    state.r2().delete("comments/article1/https://admin.test/comments/1").await.unwrap();
+    let partial = state.admin_activities(query).await.unwrap();
+    assert_eq!(partial.total, 1);
+    assert!(partial.items[0].unavailable);
 }
 
 async fn test_basic_methods(state: &WorkerState) {
