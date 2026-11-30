@@ -133,8 +133,6 @@ impl ArticleProvider for WorkerState {
             return;
         }
 
-        self.index_saved_activity("comment", &path).await;
-
         // Increment the comment count in D1
         match worker::query!(
             self.db.as_ref(),
@@ -207,8 +205,6 @@ impl ArticleProvider for WorkerState {
         }
 
         // Increment the reaction count in D1
-        self.index_saved_activity("reaction", &path).await;
-
         match worker::query!(
             self.db.as_ref(),
             "INSERT INTO reactions (slug, count) VALUES (?1, 1)\
@@ -512,21 +508,13 @@ async fn fetch(_req: HttpRequest, _env: Env, _ctx: Context) -> worker::Result<ht
 
 #[cfg(feature = "activitypub")]
 #[event(queue)]
-async fn queue_event(batch: worker::MessageBatch<admin_data::WorkerMessage>, env: Env, _ctx: Context) -> worker::Result<()> {
+async fn queue_event(batch: worker::MessageBatch<QueueData>, env: Env, _ctx: Context) -> worker::Result<()> {
     let state = setup_worker_state(&env)?;
     for message in batch.messages()? {
-        match message.body().clone() {
-            admin_data::WorkerMessage::Activity(data) => match process_queue(&state, data).await {
-                ProcessQueueResult::Finished => message.ack(),
-                ProcessQueueResult::Retry => message.retry(),
-            },
-            admin_data::WorkerMessage::Admin(job) => match state.process_admin_job(job).await {
-                Ok(()) => message.ack(),
-                Err(error) => {
-                    tracing::error!(?error, "admin indexing job failed");
-                    message.retry();
-                }
-            },
+        let data = message.body().clone();
+        match process_queue(&state, data).await {
+            ProcessQueueResult::Finished => message.ack(),
+            ProcessQueueResult::Retry => message.retry(),
         }
     }
     Ok(())

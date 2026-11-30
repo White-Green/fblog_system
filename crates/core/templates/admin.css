@@ -139,6 +139,10 @@ main {
   gap: 18px;
   margin-bottom: 26px;
 }
+.page-header > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .eyebrow {
   font-size: 11px;
   letter-spacing: 0.16em;
@@ -235,16 +239,6 @@ select {
 .selected-article strong {
   font-weight: 600;
   overflow-wrap: anywhere;
-}
-.reaction-filters {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 12px;
-}
-.reaction-filters button[aria-pressed="true"] {
-  background: var(--active);
-  border-color: var(--accent);
 }
 .list-meta {
   display: flex;

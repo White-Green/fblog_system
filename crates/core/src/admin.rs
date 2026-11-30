@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const PAGE_SIZE: usize = 20;
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AdminQuery {
     #[serde(default)]
     pub kind: String,
@@ -11,8 +12,6 @@ pub struct AdminQuery {
     pub article: String,
     #[serde(default)]
     pub author: String,
-    #[serde(default)]
-    pub reaction: String,
     #[serde(default)]
     pub search: String,
     #[serde(default)]
@@ -23,11 +22,8 @@ pub struct AdminQuery {
 impl AdminQuery {
     pub fn validate(&self) -> Result<(), AdminError> {
         if !matches!(self.kind.as_str(), "" | "comment" | "reaction")
-            || [&self.article, &self.author, &self.reaction, &self.search, &self.domain]
-                .iter()
-                .any(|s| s.len() > 2048)
+            || [&self.article, &self.author, &self.search, &self.domain].iter().any(|s| s.len() > 2048)
             || self.cursor.as_ref().is_some_and(|s| s.len() > 65536)
-            || (!self.reaction.is_empty() && serde_json::from_str::<String>(&self.reaction).is_err())
         {
             return Err(AdminError::InvalidQuery);
         }
@@ -35,7 +31,7 @@ impl AdminQuery {
     }
 
     pub fn filter_key(&self) -> String {
-        serde_json::to_string(&(&self.kind, &self.article, &self.author, &self.reaction, &self.search, &self.domain)).unwrap()
+        serde_json::to_string(&(&self.kind, &self.article, &self.author, &self.search, &self.domain)).unwrap()
     }
 }
 
@@ -51,25 +47,20 @@ pub struct Activity {
     pub kind: String,
     pub article: String,
     pub actor: String,
-    pub received_at: i64,
+    pub received_at: Option<i64>,
     pub published_at: Option<String>,
     pub content: Option<String>,
     pub unavailable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct ReactionCount {
-    pub reaction: String,
-    pub count: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
 pub struct ActivityPage {
     pub items: Vec<Activity>,
     pub next_cursor: Option<String>,
-    pub total: u64,
-    pub reactions: Vec<ReactionCount>,
-    pub history_complete: bool,
+    /// Only reactions have an exact count without scanning all R2 objects.
+    pub total: Option<u64>,
+    pub scanned: usize,
+    pub skipped: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

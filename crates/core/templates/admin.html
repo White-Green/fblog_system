@@ -21,14 +21,13 @@
   </aside>
   <main id="main" tabindex="-1">
     <header class="page-header">
-      <div><p class="eyebrow">F BLOG / ADMIN</p><h1 id="page-title">反応</h1><p id="page-description">記事に届いたコメントとリアクション。</p></div>
+      <div><p class="eyebrow">F BLOG / ADMIN</p><h1 id="page-title">反応</h1><p id="page-description">記事を選んでコメントとリアクションを確認できます。</p></div>
       <button id="refresh" type="button">再読み込み</button>
     </header>
     <noscript><p class="notice">この画面の一覧表示にはJavaScriptが必要です。</p></noscript>
     <section class="filters" aria-label="絞り込み">
       <div id="kind-filters" class="segmented" role="group" aria-label="反応の種類">
-        <button type="button" data-kind="" aria-pressed="true">すべて</button>
-        <button type="button" data-kind="comment" aria-pressed="false">コメント</button>
+        <button type="button" data-kind="comment" aria-pressed="true">コメント</button>
         <button type="button" data-kind="reaction" aria-pressed="false">リアクション</button>
       </div>
       <form id="filter-form">
@@ -39,11 +38,12 @@
         <div class="filter-actions"><button type="submit" class="primary">絞り込む</button><button id="clear" type="button" class="quiet">解除</button></div>
       </form>
       <div id="selected-article" class="selected-article" hidden></div>
-      <div id="reaction-filters" class="reaction-filters" aria-label="リアクションの種類" hidden></div>
+
     </section>
+    <p id="order-note" class="subtext" hidden></p>
     <div class="list-meta"><p id="summary" aria-live="polite">読み込み中…</p><p id="updated"></p></div>
     <p id="catalog-warning" class="notice" hidden>記事・著者名を取得できませんでした。記事パスとアカウントURLで表示します。</p>
-    <p id="history-warning" class="notice" hidden>過去データの取り込みが未完了です。一覧と件数は取り込み済みの範囲です。</p>
+    <p id="data-warning" class="notice" hidden></p>
     <div id="error" class="error" role="alert" hidden></div>
     <div class="reading-layout">
       <section id="results" aria-label="一覧" aria-busy="true"></section>

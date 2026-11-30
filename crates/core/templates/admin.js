@@ -1,7 +1,7 @@
 (() => {
   "use strict";
   const $ = (id) => document.getElementById(id);
-  const fields = ["kind", "article", "author", "reaction", "search", "domain", "cursor"];
+  const fields = ["kind", "article", "author", "search", "domain", "cursor"];
   const cache = new Map();
   let catalog = { articles: [], authors: [] };
   let page = null;
@@ -61,6 +61,7 @@
     return `${location.origin}/articles/${slug.split("/").map(encodeURIComponent).join("/")}`;
   }
   function date(value) {
+    if (value === null || value === undefined) return "日時不明";
     const d = new Date(value);
     return Number.isNaN(d.valueOf()) ? "日時不明" : dateFormat.format(d);
   }
@@ -77,7 +78,7 @@
     if (scroll) window.scrollTo({ top: 0 });
   }
   function selectArticle(slug) {
-    navigate({ article: slug, reaction: "" });
+    navigate({ article: slug, author: "", search: "", domain: "" });
   }
   function openDetail(item) {
     detailTrigger = `${item.kind}:${item.id}`;
@@ -121,7 +122,7 @@
       ),
     );
     const dl = node("dl");
-    dl.append(node("dt", `取込日時（${timeZone}）`), node("dd", date(item.received_at)));
+    dl.append(node("dt", `受信処理日時（${timeZone}）`), node("dd", date(item.received_at)));
     if (item.published_at) dl.append(node("dt", `投稿日時（${timeZone}）`), node("dd", date(item.published_at)));
     panel.append(dl);
     const links = node("div", undefined, "detail-links");
@@ -146,8 +147,8 @@
       node("p", text || "（本文なし）", `entry-body ${item.kind === "comment" ? "excerpt" : "reaction-content"}`),
     );
     const bottom = node("div", undefined, "entry-bottom");
-    const time = node("time", `取込 ${date(item.received_at)}`);
-    time.dateTime = new Date(item.received_at).toISOString();
+    const time = node("time", `受信処理 ${date(item.received_at)}`);
+    if (item.received_at != null) time.dateTime = new Date(item.received_at).toISOString();
     const detail = button(item.kind === "comment" ? "全文・詳細を読む" : "詳細を見る", () => openDetail(item));
     detail.dataset.activity = `${item.kind}:${item.id}`;
     bottom.append(time, detail);
@@ -168,22 +169,23 @@
     document.title = `${$("page-title").textContent} | Fブログ 管理`;
     $("page-description").textContent = followers
       ? "ブログをフォローしているアカウント。"
-      : "記事に届いたコメントとリアクション。";
+      : "記事を選んでコメントとリアクションを確認できます。";
     document.querySelectorAll("[data-view]").forEach((a) => {
       if (a.dataset.view === view()) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     });
-    $("kind-filters").hidden = followers;
+    $("kind-filters").hidden = followers || !p.get("article");
+    $("article").required = !followers;
     $("article-field").hidden = followers;
     $("search-field").hidden = !followers;
     $("domain-field").hidden = !followers;
-    $("author-field").hidden = catalog.authors.length < 2 && !p.get("author");
+    $("author-field").hidden = !followers || (catalog.authors.length < 2 && !p.get("author"));
     if (p.get("author") && ![...$("author").options].some((o) => o.value === p.get("author")))
       $("author").append(new Option(p.get("author"), p.get("author")));
     for (const field of ["article", "author", "search", "domain"]) $(field).value = p.get(field) || "";
     document
       .querySelectorAll("[data-kind]")
-      .forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.kind === (p.get("kind") || ""))));
+      .forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.kind === (p.get("kind") || "comment"))));
     const selected = $("selected-article");
     selected.replaceChildren();
     selected.hidden = followers || !p.get("article");
@@ -191,53 +193,71 @@
       selected.append(
         node("strong", title(p.get("article"))),
         externalLink("公開記事 ↗", articleUrl(p.get("article"))),
-        button("記事の絞り込みを解除", () => selectArticle(""), "quiet"),
+        button("記事を選び直す", () => selectArticle(""), "quiet"),
       );
     $("first-page").hidden = !p.get("cursor");
+  }
+  function renderArticleChooser() {
+    page = null;
+    syncControls();
+    $("summary").textContent = "確認する記事を選んでください";
+    $("updated").textContent = "";
+    $("next-page").hidden = true;
+    $("first-page").hidden = true;
+    $("order-note").hidden = true;
+    $("data-warning").hidden = true;
+    $("detail").hidden = true;
+    document.body.classList.remove("detail-open");
+    const results = $("results");
+    results.replaceChildren();
+    for (const article of catalog.articles) {
+      const card = node("article", undefined, "entry");
+      card.append(button(article.title, () => selectArticle(article.slug), "article-button"));
+      card.append(node("p", article.slug, "subtext"));
+      if (article.author) card.append(node("p", authorName(article.author), "authors"));
+      results.append(card);
+    }
+    if (!catalog.articles.length) results.append(node("p", "上の記事欄に記事パスを入力して表示できます。", "empty"));
+    results.setAttribute("aria-busy", "false");
+    $("refresh").disabled = false;
   }
   function render(result) {
     page = result.data;
     syncControls();
     const followers = view() === "followers";
-    $("summary").textContent =
-      `${page.items.length}件を表示 / 対象 ${page.total.toLocaleString()}${followers ? "アカウント" : "件"}`;
-    $("updated").textContent = `最終取得 ${date(result.at)}（${timeZone}）`;
-    $("history-warning").hidden = followers || page.history_complete;
+    const comments = !followers && params().get("kind") !== "reaction";
+    $("summary").textContent = comments
+      ? "このページに " + page.items.length + "件を表示（総件数は未集計）"
+      : page.items.length + "件を表示 / 対象 " + page.total.toLocaleString() + (followers ? "アカウント" : "件");
+    $("updated").textContent = "最終取得 " + date(result.at) + "（" + timeZone + "）";
+    $("order-note").hidden = followers;
+    $("order-note").textContent = comments
+      ? "コメントは保存キー順です。新着順ではありません。1回に最大20件の保存データを確認します。"
+      : "現在有効なリアクションをアカウントURL順で表示します。";
+    $("data-warning").hidden = followers || !page.skipped;
+    $("data-warning").textContent =
+      "このページには読み取れない保存データが" + (page.skipped || 0) + "件あります。表示件数には含まれていません。";
     const results = $("results");
     results.replaceChildren(...page.items.map(followers ? renderFollower : renderActivity));
     if (!page.items.length) {
-      const filtered = ["article", "author", "kind", "reaction", "search", "domain", "cursor"].some((name) =>
-        params().get(name),
-      );
-      results.append(
-        node(
-          "p",
-          filtered
-            ? "この条件に一致する情報はありません。"
-            : followers
-              ? "まだフォロワーはいません。"
-              : page.history_complete
-                ? "まだ反応はありません。"
-                : "取り込み済みの反応はありません。",
-          "empty",
-        ),
-      );
+      let message;
+      if (comments) {
+        message = page.next_cursor
+          ? "このページに表示できるコメントはありません。次のページも確認してください。"
+          : params().get("cursor") || page.skipped
+            ? "このページに表示できるコメントはありません。"
+            : "この記事のコメントはありません。";
+      } else if (followers) {
+        message = ["author", "search", "domain", "cursor"].some((name) => params().get(name))
+          ? "この条件に一致するフォロワーはいません。"
+          : "まだフォロワーはいません。";
+      } else
+        message = params().get("cursor")
+          ? "このページにリアクションはありません。"
+          : "この記事に有効なリアクションはありません。";
+      results.append(node("p", message, "empty"));
     }
     $("next-page").hidden = !page.next_cursor;
-    const reactions = $("reaction-filters");
-    reactions.replaceChildren();
-    reactions.hidden = followers || !params().get("article") || !page.reactions?.length;
-    if (!reactions.hidden) {
-      if (params().get("reaction")) reactions.append(button("すべての種類", () => navigate({ reaction: "" })));
-      for (const entry of page.reactions) {
-        const label = entry.reaction || "いいね";
-        const b = button(`${label} · ${entry.count}件`, () =>
-          navigate({ kind: "reaction", reaction: JSON.stringify(entry.reaction) }),
-        );
-        b.setAttribute("aria-pressed", String(params().get("reaction") === JSON.stringify(entry.reaction)));
-        reactions.append(b);
-      }
-    }
     renderDetail();
   }
   async function getJson(url, signal) {
@@ -257,6 +277,11 @@
     const controller = new AbortController();
     request = controller;
     syncControls();
+    if (view() === "activities" && !params().get("article")) {
+      $("error").hidden = true;
+      renderArticleChooser();
+      return;
+    }
     const requestKey = key();
     const previous = cache.get(requestKey);
     $("error").hidden = true;
@@ -273,8 +298,8 @@
       $("summary").textContent = "読み込み中…";
       $("updated").textContent = "";
       $("next-page").hidden = true;
-      $("history-warning").hidden = true;
-      $("reaction-filters").hidden = true;
+      $("data-warning").hidden = true;
+      $("order-note").hidden = true;
       $("detail").hidden = true;
       document.body.classList.remove("detail-open");
     }
@@ -282,7 +307,9 @@
     $("refresh").disabled = true;
     try {
       const query = new URLSearchParams();
-      for (const field of fields) if (params().get(field)) query.set(field, params().get(field));
+      const relevant =
+        view() === "followers" ? ["author", "search", "domain", "cursor"] : ["article", "kind", "cursor"];
+      for (const field of relevant) if (params().get(field)) query.set(field, params().get(field));
       const data = await getJson(`/admin/api/${view()}?${query}`, controller.signal);
       if (requestKey !== key() || controller.signal.aborted) return;
       const result = { data, at: Date.now() };
@@ -323,7 +350,7 @@
   );
   document
     .querySelectorAll("[data-kind]")
-    .forEach((b) => b.addEventListener("click", () => navigate({ kind: b.dataset.kind, reaction: "" })));
+    .forEach((b) => b.addEventListener("click", () => navigate({ kind: b.dataset.kind })));
   $("filter-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const articleValue = $("article").value.trim();
@@ -331,7 +358,7 @@
     navigate(
       view() === "followers"
         ? { search: $("search").value.trim(), domain: $("domain").value.trim(), author: $("author").value }
-        : { article, author: $("author").value, reaction: "" },
+        : { article, author: "", search: "", domain: "" },
     );
   });
   $("clear").addEventListener("click", () => navigate(Object.fromEntries(fields.map((f) => [f, ""]))));
@@ -388,7 +415,8 @@
       if (selectedAuthor && !catalog.authors.some((a) => a.id === selectedAuthor))
         $("author").append(new Option(selectedAuthor, selectedAuthor));
       const cached = cache.get(key());
-      if (cached) render(cached);
+      if (view() === "activities" && !params().get("article")) renderArticleChooser();
+      else if (cached) render(cached);
       else syncControls();
     })
     .catch(() => {

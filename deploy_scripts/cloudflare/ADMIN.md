@@ -1,41 +1,23 @@
 # Read-only administration
 
-`/admin` shows received comments/reactions and followers. All UI and API routes are inside the existing Cloudflare Access middleware. No management write endpoints, content editing, moderation, follow changes or delivery retries are exposed. Assets and API responses use `private, no-store`.
+The admin UI reads existing D1 tables and R2 objects directly. There are no new database migrations, admin tables, indexes, backfills, queue jobs, or writes on receipt for this feature. Existing ActivityPub ingestion and delivery are unchanged.
 
-## Deployment and existing records
+## Deployment
 
-1. Apply D1 migrations through the usual `setup_resources.sh` deployment step (including `0004_admin_activity.sql`). Deploy the Worker and generated assets together. The Astro build produces `/raw__/admin/catalog.json` containing only public article/author metadata.
-2. After deployment, enqueue the two lines in `deploy_scripts/cloudflare/admin_backfill.jsonl` through the existing queue helper:
+Deploy the Worker and static assets together using the usual deployment procedure. The Astro build produces /raw__/admin/catalog.json with public article/author metadata. Only the pre-existing schema (migrations 0001 through 0003) is required. No additional migration or data import is required for this admin UI. D1 is still required by the blog's existing features.
 
-   ```sh
-   # Run from the repository root. Use the queue helper's existing
-   # CF_ACCOUNT_ID / CF_API_TOKEN environment variables; do not put credentials in files.
-   ./crates/cloudflare_workers/send_to_queue.sh "$PROJECT_NAME-job-queue" ./deploy_scripts/cloudflare/admin_backfill.jsonl
-   ```
+All /admin routes, including API, CSS and JavaScript, remain behind the existing Cloudflare Access middleware. GET is the only application operation. Responses use private/no-store; received HTML is rendered as text without loading remote images or scripts. Editing, moderation, follow changes and delivery retries are not exposed.
 
-   This is an explicit operator maintenance operation, never triggered by a page view. It indexes existing R2 records in pages of 20 and enqueues continuations. Re-running is idempotent. Do not run overlapping backfills of the same kind. New receipts are indexed automatically; failed indexing is queued for retry.
-3. Check `admin_index_state`: both `comment` and `reaction` should have `complete = 1` and `skipped = 0`. Until then, the UI labels its counts as covering only indexed records. If old objects cannot be decoded/read, the job finishes with incomplete coverage and a skipped count; inspect Worker logs, resolve the cause and rerun. A failed live index update also marks coverage incomplete; rerun a backfill after resolving the failure.
+## Reading existing data
 
-Backfill leaves original R2 objects and the existing public counters unchanged. It reads article ownership from deployed assets; records for articles no longer in those assets remain visible under all authors with their slug, but cannot reliably be assigned to a historical author. The read model retains the original index timestamp on repeat deliveries.
-
-## Meaning of the data
-
-- Comments are unique by `(kind, slug, id)`. HTML is rendered as plain text in the UI; no remote images or scripts are loaded.
-- Reactions are visible only when `(slug, actor, id)` matches `reaction_actors`. The existing storage model retains one active reaction per article/account. R2 history alone is not treated as current state.
-- Counts and reaction groups use the same selection as the list, not the increment-only public counters. R2 body failures retain row metadata and show an unavailable-body message.
-- Followers are deduplicated by account URL, with distinct followed authors. Domain filtering uses the URL authority (including a port when present), not shared inbox addresses. Follow times and remote profile metadata are not recorded and are not invented.
-- Lists use 20-row keyset pages. Activity cursors carry a maximum sequence plus timestamp/sequence position, excluding newly inserted historical records. Follower cursors carry a rowid ceiling and account position. Cursors are bound to the view and filters; changing filters starts at the beginning. Undo/unfollow changes remain effective between page requests; these are not immutable historical snapshots.
-- `reaction` API filters contain a JSON-encoded string (e.g. `""` for plain Like), distinguishing an empty reaction from no filter.
-- External deletion/edit synchronization and delivery-status history are outside this change.
+- Start by selecting an article (or entering its exact slug, including an old article no longer in the catalog), then choose Comments or Reactions. There is no cross-article newest-first feed or reaction-type aggregate/filter.
+- Comments: list comments/{slug}/ in R2 key order, scan at most 20 objects per request and follow R2's cursor. Validate the exact slug using the stored activity ID because nested article slugs and URL IDs both contain slashes. A page can contain fewer than 20 matching comments, or no matches while still having a next page. Duplicate object keys naturally appear once. No global count or newest-first ordering is claimed.
+- Missing or malformed comment records are skipped with an explicit per-page warning. Records positively identified as another article are excluded. Backend read failures return an error instead of being represented as an empty list.
+- Reactions: page the existing reaction_actors table by actor_id for the exact slug, then read reactions/{slug}/{reaction_id} in R2. The stored ID and author must match the current D1 pointer. Undo is effective when that pointer is removed; old R2 objects are never treated as current reactions. Count and pointer rows are read in one D1 batch, and the original public reaction counter is not used. Missing/mismatched bodies keep the account and ID but show unavailable content and unknown time. Empty reaction text means a plain Like.
+- Followers: read and deduplicate existing followers by account URL, retaining distinct followed authors. Search is literal; the domain filter uses URL authority including a port. The existing author/search/domain filters and 20-account keyset pages remain available. Follow times and remote profile metadata are not invented.
+- Cursors are bound to their kind/view and filters. R2 pages and D1-to-R2 reads are live reads, not an immutable cross-storage snapshot. New receipts, Undo and unfollow can affect later requests. Refresh starts at the beginning; previously viewed pages can remain in the browser's temporary page cache until refreshed. Follower cursors retain a rowid ceiling, but this is not a snapshot guarantee because SQLite may reuse rowids.
+- Received-processing timestamps come from the stored proceed_at field (not first receipt history or the R2 upload timestamp). Comment publication time is shown separately. Displayed dates use the browser timezone.
 
 ## Validation
 
-```sh
-cargo test --locked -p fblog_system_core --lib
-cargo test --locked -p fblog_system_frontend_cloudflare_workers --lib
-cargo build --locked -p fblog_system_frontend_cloudflare_workers --target wasm32-unknown-unknown
-node --test tests/admin_sql.test.mjs
-node --check crates/core/templates/admin.js
-```
-
-The SQL tests run the actual migration/query files using Node's SQLite module (Node 24+). Existing Cloudflare integration tests also exercise the read model through the Worker bindings. Do not use test-mode Workers in production: they deliberately expose test endpoints without Access.
+Run Rust core/Worker library tests, node --test tests/admin_sql.test.mjs, node --check crates/core/templates/admin.js, clippy, rustfmt and the Wasm build. SQL tests use only the original migrations 0001–0003. Worker binding tests seed legacy-format R2 data directly and verify bounded scans, nested slugs, malformed records, active/undone reactions, missing bodies and follower pagination. Test-mode Workers deliberately expose test endpoints without Access and must not be used in production.
