@@ -14,6 +14,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 digest = { workspace = true }
 futures = { workspace = true }
+html2text = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
 mime = { workspace = true }

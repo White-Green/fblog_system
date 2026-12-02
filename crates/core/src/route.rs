@@ -30,11 +30,12 @@ where
     S: Send + Sync + Clone + 'static,
 {
     Router::<E>::new()
-        .route("/", get(admin::admin_get))
-        .route("/style.css", get(admin::stylesheet))
-        .route("/app.js", get(admin::javascript))
+        .route("/", get(admin::articles_page::<E>))
+        .route("/followers", get(admin::followers_page::<E>))
+        .route("/bootstrap.min.css", get(admin::stylesheet))
         .route("/api/activities", get(admin::activities::<E>))
         .route("/api/followers", get(admin::followers::<E>))
         .route("/api/catalog", get(admin::catalog::<E>))
+        .layer(axum::middleware::map_response(admin::response_headers))
         .with_state(state)
 }

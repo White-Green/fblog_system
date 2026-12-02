@@ -432,7 +432,11 @@ fn start() {
         .without_time()
         .with_writer(MakeConsoleWriter);
     let perf_layer = tracing_web::performance_layer().with_details_from_fields(Pretty::default());
-    tracing_subscriber::registry().with(fmt_layer).with(perf_layer).init();
+    // html5ever's token-level diagnostics contain the received comment text.
+    let targets = tracing_subscriber::filter::Targets::new()
+        .with_default(tracing::Level::TRACE)
+        .with_target("html5ever", tracing::level_filters::LevelFilter::OFF);
+    tracing_subscriber::registry().with(targets).with(fmt_layer).with(perf_layer).init();
 }
 
 // Setup function to create WorkerState from environment

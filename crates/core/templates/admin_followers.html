@@ -1,0 +1,41 @@
+{% extends "admin.html" %}
+{% block title %}フォロワー{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">フォロワー</h1>
+<form class="card card-body mb-4" action="/admin/followers" method="get">
+  <div class="row g-3">
+    <div class="col-md-4">
+      <label class="form-label" for="author">フォロー先の著者</label>
+      <input class="form-control" id="author" name="author" list="authors" value="{{ filters.author }}" placeholder="すべての著者">
+      <datalist id="authors">
+        {% if let Some(c) = catalog %}{% for a in c.authors %}<option value="{{ a.id }}">{{ a.name }}</option>{% endfor %}{% endif %}
+      </datalist>
+    </div>
+    <div class="col-md-4">
+      <label class="form-label" for="search">アカウントURL（部分一致）</label>
+      <input class="form-control" id="search" name="search" type="search" value="{{ filters.search }}">
+    </div>
+    <div class="col-md-4">
+      <label class="form-label" for="domain">ドメイン</label>
+      <input class="form-control" id="domain" name="domain" value="{{ filters.domain }}" placeholder="social.example">
+    </div>
+  </div>
+  <div class="d-flex gap-2 mt-3">
+    <button class="btn btn-primary" type="submit">絞り込む</button>
+    <a class="btn btn-outline-secondary" href="/admin/followers">解除</a>
+  </div>
+</form>
+{% if catalog.is_none() %}<p class="alert alert-warning">著者名を取得できませんでした。著者IDで表示します。</p>{% endif %}
+<p class="text-body-secondary">{{ page.total }}アカウント中 {{ page.items.len() }}件を表示</p>
+<ul class="list-group mb-3">
+  {% for item in page.items %}
+    <li class="list-group-item">
+      {% if let Some(url) = self::http_url(item.actor) %}<a href="{{ url }}" rel="noreferrer">{{ item.actor }}</a>{% else %}{{ item.actor }}{% endif %}
+      <div class="small text-body-secondary">{{ item.domain }}</div>
+      <div>フォロー先：{% for id in item.authors %}{{ self::author_name(catalog, id) }}{% if !loop.last %}、{% endif %}{% endfor %}</div>
+    </li>
+  {% else %}<li class="list-group-item">この条件に一致するフォロワーはいません。</li>
+  {% endfor %}
+</ul>
+{% include "admin_pagination.html" %}
+{% endblock %}

@@ -11,7 +11,7 @@ function database() {
     db.exec(read("crates/cloudflare_workers/migrations/" + file + ".sql"));
   return db;
 }
-const bind = (values) => Object.fromEntries(values.map((value, index) => ["?" + (index + 1), String(value)]));
+const bind = (values) => Object.fromEntries(values.map((value, index) => ["?" + (index + 1), value]));
 test("existing schema exposes only the current reaction ID, including Undo", () => {
   const db = database();
   const put = db.prepare("INSERT OR REPLACE INTO reaction_actors VALUES (?, ?, ?)");
@@ -31,14 +31,14 @@ test("reaction pagination is stable across an Undo before the cursor", () => {
   const db = database();
   const put = db.prepare("INSERT INTO reaction_actors VALUES (?, ?, ?)");
   for (let i = 0; i < 25; i++) put.run("post", "actor-" + String(i).padStart(2, "0"), "id-" + i);
-  const sql = "SELECT actor_id, reaction_id " + reactions + " AND actor_id > ?2 ORDER BY actor_id LIMIT 20";
-  const first = db.prepare(sql).all(bind(["post", ""]));
+  const sql = "SELECT actor_id, reaction_id " + reactions + " AND actor_id > ?2 ORDER BY actor_id LIMIT ?3";
+  const first = db.prepare(sql).all(bind(["post", "", 20]));
   db.prepare("DELETE FROM reaction_actors WHERE actor_id = ?").run(first[0].actor_id);
-  const second = db.prepare(sql).all(bind(["post", first.at(-1).actor_id]));
+  const second = db.prepare(sql).all(bind(["post", first.at(-1).actor_id, 20]));
   assert.equal(first.length, 20);
   assert.equal(second.length, 5);
   assert.equal(new Set([...first, ...second].map((row) => row.reaction_id)).size, 25);
-  assert.equal(db.prepare(sql).all(bind(["' OR 1=1 --", ""])).length, 0);
+  assert.equal(db.prepare(sql).all(bind(["' OR 1=1 --", "", 20])).length, 0);
   db.close();
 });
 test("invalid legacy pointers do not create phantom reaction rows", () => {
@@ -79,10 +79,10 @@ test("follower keyset pages avoid duplicates after unfollow", () => {
       String(i),
     );
   const ceiling = db.prepare("SELECT MAX(rowid) AS n FROM followers").get().n;
-  const sql = "SELECT actor " + followers + " AND actor > ?5 GROUP BY actor ORDER BY actor LIMIT 20";
-  const first = db.prepare(sql).all(bind([ceiling, "", "", "", ""]));
+  const sql = "SELECT actor " + followers + " AND actor > ?5 GROUP BY actor ORDER BY actor LIMIT ?6";
+  const first = db.prepare(sql).all(bind([ceiling, "", "", "", "", 20]));
   db.prepare("DELETE FROM followers WHERE follower_id = ?").run(first[0].actor);
-  const second = db.prepare(sql).all(bind([ceiling, "", "", "", first.at(-1).actor]));
+  const second = db.prepare(sql).all(bind([ceiling, "", "", "", first.at(-1).actor, 20]));
   assert.equal(second.length, 5);
   assert.equal(new Set([...first, ...second].map((row) => row.actor)).size, 25);
   db.close();

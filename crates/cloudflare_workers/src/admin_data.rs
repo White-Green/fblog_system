@@ -1,50 +1,16 @@
 //! Reads existing R2 objects and D1 tables without maintaining a separate index.
 use crate::WorkerState;
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use fblog_system_core::admin::*;
 use http_body_util::BodyExt;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 const FOLLOWER_FROM: &str = include_str!("admin_data/follower_from.sql");
 const REACTION_FROM: &str = include_str!("admin_data/reaction_from.sql");
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor {
-    scope: String,
-    filters: String,
-    after: String,
-    snapshot: i64,
-}
-
-fn encode_cursor(cursor: &Cursor) -> String {
-    URL_SAFE_NO_PAD.encode(serde_json::to_vec(cursor).unwrap())
-}
-
-fn decode_cursor(query: &AdminQuery, scope: &str) -> Result<Option<Cursor>, AdminError> {
-    query
-        .cursor
-        .as_ref()
-        .map(|value| {
-            let bytes = URL_SAFE_NO_PAD.decode(value).map_err(|_| AdminError::InvalidQuery)?;
-            let cursor: Cursor = serde_json::from_slice(&bytes).map_err(|_| AdminError::InvalidQuery)?;
-            if cursor.scope != scope || cursor.filters != query.filter_key() || cursor.snapshot < 0 || cursor.after.is_empty() {
-                return Err(AdminError::InvalidQuery);
-            }
-            Ok(cursor)
-        })
-        .transpose()
-}
-
 fn unavailable(error: impl std::fmt::Debug) -> AdminError {
     tracing::error!(?error, "admin read failed");
     AdminError::Unavailable
-}
-
-fn bind(statement: worker::D1PreparedStatement, values: &[String]) -> worker::Result<worker::D1PreparedStatement> {
-    statement.bind(&values.iter().map(|value| wasm_bindgen::JsValue::from_str(value)).collect::<Vec<_>>())
 }
 
 #[derive(Deserialize)]
@@ -87,41 +53,38 @@ impl AdminProvider for WorkerState {
     }
 
     #[worker::send]
-    async fn admin_activities(&self, query: AdminQuery) -> Result<ActivityPage, AdminError> {
-        query.validate()?;
-        if query.article.trim().is_empty() || !query.author.is_empty() || !query.search.is_empty() || !query.domain.is_empty() {
-            return Err(AdminError::InvalidQuery);
-        }
-        if query.kind == "reaction" {
-            self.read_reactions(&query).await
-        } else {
-            self.read_comments(&query).await
+    async fn admin_activities(&self, query: ActivityQuery) -> Result<ActivityPage, AdminError> {
+        match query.filters.kind {
+            ActivityKind::Comment => self.read_comments(&query).await,
+            ActivityKind::Reaction => self.read_reactions(&query).await,
         }
     }
 
     #[worker::send]
-    async fn admin_followers(&self, query: AdminQuery) -> Result<FollowerPage, AdminError> {
-        query.validate()?;
-        if !query.article.is_empty() || !query.kind.is_empty() {
-            return Err(AdminError::InvalidQuery);
-        }
-        let cursor = decode_cursor(&query, "followers")?;
-        let snapshot = match &cursor {
-            Some(cursor) => cursor.snapshot,
-            None => self
-                .db
-                .prepare("SELECT COALESCE(MAX(rowid), 0) AS snapshot FROM followers")
-                .first::<i64>(Some("snapshot"))
+    async fn admin_followers(&self, query: FollowerQuery) -> Result<FollowerPage, AdminError> {
+        let snapshot = match &query.position {
+            Some(position) => position.snapshot,
+            None => worker::query!(self.db.as_ref(), "SELECT COALESCE(MAX(rowid), 0) AS snapshot FROM followers")
+                .first::<u64>(Some("snapshot"))
                 .await
                 .map_err(unavailable)?
                 .unwrap_or(0),
         };
-        let mut params = vec![snapshot.to_string(), query.author.clone(), query.search.clone(), query.domain.clone()];
-        let total_query = bind(self.db.prepare(format!("SELECT COUNT(DISTINCT actor) AS count {FOLLOWER_FROM}")), &params).map_err(unavailable)?;
-        params.push(cursor.as_ref().map_or_else(String::new, |c| c.after.clone()));
-        let rows_query = bind(self.db.prepare(format!(
-            "SELECT actor, MIN(domain) AS domain, json_group_array(DISTINCT username) AS authors {FOLLOWER_FROM} AND actor > ?5 GROUP BY actor ORDER BY actor LIMIT {}", PAGE_SIZE + 1
-        )), &params).map_err(unavailable)?;
+        let filters = &query.filters;
+        let after = query.position.as_ref().map_or("", |p| p.after.0.as_str());
+        let total_query = worker::query!(
+            self.db.as_ref(),
+            format!("SELECT COUNT(DISTINCT actor) AS count {FOLLOWER_FROM}"),
+            snapshot,
+            filters.author,
+            filters.search,
+            filters.domain,
+        )
+        .map_err(unavailable)?;
+        let rows_query = worker::query!(
+            self.db.as_ref(), format!("SELECT actor, MIN(domain) AS domain, json_group_array(DISTINCT username) AS authors {FOLLOWER_FROM} AND actor > ?5 GROUP BY actor ORDER BY actor LIMIT ?6"),
+            snapshot, filters.author, filters.search, filters.domain, after, PAGE_SIZE + 1,
+        ).map_err(unavailable)?;
         let mut batch = self.db.batch(vec![total_query, rows_query]).await.map_err(unavailable)?.into_iter();
         let total = batch
             .next()
@@ -135,11 +98,9 @@ impl AdminProvider for WorkerState {
         rows.truncate(PAGE_SIZE);
         let next_cursor = if has_more {
             rows.last().map(|row| {
-                encode_cursor(&Cursor {
-                    scope: "followers".into(),
-                    filters: query.filter_key(),
+                query.encode_cursor(FollowerPosition {
                     snapshot,
-                    after: row.actor.clone(),
+                    after: After(row.actor.clone()),
                 })
             })
         } else {
@@ -179,12 +140,12 @@ impl WorkerState {
         }
     }
 
-    async fn read_comments(&self, query: &AdminQuery) -> Result<ActivityPage, AdminError> {
-        let cursor = decode_cursor(query, "comments")?;
+    async fn read_comments(&self, query: &ActivityQuery) -> Result<ActivityPage, AdminError> {
+        let article = query.filters.article.as_str();
         let bucket = self.r2();
-        let mut listing = bucket.list().prefix(format!("comments/{}/", query.article)).limit(PAGE_SIZE as u32);
-        if let Some(cursor) = cursor {
-            listing = listing.cursor(cursor.after);
+        let mut listing = bucket.list().prefix(format!("comments/{article}/")).limit(PAGE_SIZE as u32);
+        if let Some(after) = &query.position {
+            listing = listing.cursor(after.0.clone());
         }
         // Bound work by scanned objects, not matches: nested slugs can share this prefix.
         let page = listing.execute().await.map_err(unavailable)?;
@@ -201,7 +162,7 @@ impl WorkerState {
                 skipped += 1;
                 continue;
             };
-            if slug != query.article {
+            if slug != article {
                 continue;
             }
             if body.content.is_none() || body.author_id.is_empty() {
@@ -210,7 +171,7 @@ impl WorkerState {
             }
             items.push(Activity {
                 id: body.id,
-                kind: "comment".into(),
+                kind: ActivityKind::Comment,
                 article: slug,
                 actor: body.author_id,
                 received_at: Some(body.proceed_at.timestamp_millis()),
@@ -221,12 +182,7 @@ impl WorkerState {
         }
         let next_cursor = if page.truncated() {
             let after = page.cursor().filter(|value| !value.is_empty()).ok_or(AdminError::Unavailable)?;
-            Some(encode_cursor(&Cursor {
-                scope: "comments".into(),
-                filters: query.filter_key(),
-                after,
-                snapshot: 0,
-            }))
+            Some(query.encode_cursor(After(after)))
         } else {
             None
         };
@@ -239,20 +195,16 @@ impl WorkerState {
         })
     }
 
-    async fn read_reactions(&self, query: &AdminQuery) -> Result<ActivityPage, AdminError> {
-        let cursor = decode_cursor(query, "reactions")?;
-        let count_query = bind(
-            self.db.prepare(format!("SELECT COUNT(*) AS count {REACTION_FROM}")),
-            std::slice::from_ref(&query.article),
-        )
-        .map_err(unavailable)?;
-        let params = vec![query.article.clone(), cursor.map_or_else(String::new, |cursor| cursor.after)];
-        let rows_query = bind(
-            self.db.prepare(format!(
-                "SELECT actor_id, reaction_id {REACTION_FROM} AND actor_id > ?2 ORDER BY actor_id LIMIT {}",
-                PAGE_SIZE + 1
-            )),
-            &params,
+    async fn read_reactions(&self, query: &ActivityQuery) -> Result<ActivityPage, AdminError> {
+        let article = query.filters.article.as_str();
+        let after = query.position.as_ref().map_or("", |p| p.0.as_str());
+        let count_query = worker::query!(self.db.as_ref(), format!("SELECT COUNT(*) AS count {REACTION_FROM}"), article).map_err(unavailable)?;
+        let rows_query = worker::query!(
+            self.db.as_ref(),
+            format!("SELECT actor_id, reaction_id {REACTION_FROM} AND actor_id > ?2 ORDER BY actor_id LIMIT ?3"),
+            article,
+            after,
+            PAGE_SIZE + 1,
         )
         .map_err(unavailable)?;
         let mut batch = self.db.batch(vec![count_query, rows_query]).await.map_err(unavailable)?.into_iter();
@@ -267,29 +219,22 @@ impl WorkerState {
         let has_more = rows.len() > PAGE_SIZE;
         rows.truncate(PAGE_SIZE);
         let next_cursor = if has_more {
-            rows.last().map(|row| {
-                encode_cursor(&Cursor {
-                    scope: "reactions".into(),
-                    filters: query.filter_key(),
-                    after: row.actor_id.clone(),
-                    snapshot: 0,
-                })
-            })
+            rows.last().map(|row| query.encode_cursor(After(row.actor_id.clone())))
         } else {
             None
         };
         let scanned = rows.len();
         let mut items = Vec::with_capacity(scanned);
         for row in rows {
-            let key = format!("reactions/{}/{}", query.article, row.reaction_id);
+            let key = format!("reactions/{article}/{}", row.reaction_id);
             let body = self
                 .read_stored_activity(&key)
                 .await?
                 .filter(|body| body.id == row.reaction_id && body.author_id == row.actor_id && body.reaction.is_some());
             items.push(Activity {
                 id: row.reaction_id,
-                kind: "reaction".into(),
-                article: query.article.clone(),
+                kind: ActivityKind::Reaction,
+                article: article.to_owned(),
                 actor: row.actor_id,
                 received_at: body.as_ref().map(|body| body.proceed_at.timestamp_millis()),
                 published_at: None,
@@ -333,26 +278,5 @@ mod tests {
             Some("2026/post")
         );
         assert!(stored_slug("comment", "comments/wrong", id).is_none());
-    }
-
-    #[test]
-    fn cursors_cannot_cross_kinds_articles_or_views() {
-        let mut query = AdminQuery {
-            article: "nested/post".into(),
-            ..Default::default()
-        };
-        query.cursor = Some(encode_cursor(&Cursor {
-            scope: "comments".into(),
-            filters: query.filter_key(),
-            after: "r2-cursor".into(),
-            snapshot: 0,
-        }));
-        assert!(decode_cursor(&query, "comments").unwrap().is_some());
-        assert!(decode_cursor(&query, "reactions").is_err());
-        assert!(decode_cursor(&query, "followers").is_err());
-        query.article = "other".into();
-        assert!(decode_cursor(&query, "comments").is_err());
-        query.cursor = Some("invalid".into());
-        assert!(decode_cursor(&query, "comments").is_err());
     }
 }

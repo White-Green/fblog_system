@@ -13,8 +13,8 @@ pub async fn run_all_tests(state: WorkerState) {
 }
 
 async fn test_admin_read_model(state: &WorkerState) {
-    use fblog_system_core::admin::{AdminProvider, AdminQuery};
-    assert!(state.admin_activities(AdminQuery::default()).await.is_err());
+    use fblog_system_core::admin::{ActivityQuery, AdminProvider, FollowerQuery};
+    assert!(serde_json::from_value::<ActivityQuery>(json!({})).is_err());
     // Seed only the original R2 layout, without going through ingestion or a backfill.
     let slug = "admin/nested";
     for i in 0..25 {
@@ -39,15 +39,12 @@ async fn test_admin_read_model(state: &WorkerState) {
         .execute()
         .await
         .unwrap();
-    let mut query = AdminQuery {
-        article: slug.into(),
-        ..Default::default()
-    };
+    let mut params = json!({"article": slug});
     let mut ids = HashSet::new();
     let mut skipped = 0;
     let mut requests = 0;
     loop {
-        let page = state.admin_activities(query.clone()).await.unwrap();
+        let page = state.admin_activities(serde_json::from_value(params.clone()).unwrap()).await.unwrap();
         assert!(page.total.is_none());
         assert!(page.scanned <= 20);
         assert!(page.items.iter().all(|item| item.article == slug && !item.unavailable));
@@ -60,21 +57,17 @@ async fn test_admin_read_model(state: &WorkerState) {
             assert!(ids.is_empty());
             assert!(page.next_cursor.is_some());
         }
-        query.cursor = page.next_cursor;
-        if query.cursor.is_none() {
+        let Some(cursor) = page.next_cursor else {
             break;
-        }
+        };
+        params["cursor"] = cursor.into();
         assert!(requests < 10);
     }
     assert_eq!(ids.len(), 25);
     assert_eq!(skipped, 1);
     assert!(requests > 1);
 
-    let query = AdminQuery {
-        article: "article1".into(),
-        kind: "reaction".into(),
-        ..Default::default()
-    };
+    let query: ActivityQuery = serde_json::from_value(json!({"article":"article1", "kind":"reaction"})).unwrap();
     // The preceding test leaves a public counter of zero, but one active reaction.
     let page = state.admin_activities(query.clone()).await.unwrap();
     assert_eq!(page.total, Some(1));
@@ -82,12 +75,13 @@ async fn test_admin_read_model(state: &WorkerState) {
     assert!(!page.items[0].unavailable);
     state.remove_reaction_by("article1", "https://actor2.test/users/actor2").await;
     assert_eq!(state.admin_activities(query.clone()).await.unwrap().total, Some(0));
-    state
-        .db
-        .prepare("INSERT INTO reaction_actors VALUES ('article1', 'https://admin.test/missing', 'missing')")
-        .run()
-        .await
-        .unwrap();
+    worker::query!(
+        state.db.as_ref(),
+        "INSERT INTO reaction_actors VALUES ('article1', 'https://admin.test/missing', 'missing')"
+    )
+    .run()
+    .await
+    .unwrap();
     let missing = state.admin_activities(query).await.unwrap();
     assert_eq!(missing.total, Some(1));
     assert!(missing.items[0].unavailable);
@@ -99,21 +93,18 @@ async fn test_admin_read_model(state: &WorkerState) {
             .await;
     }
     let followers = state
-        .admin_followers(AdminQuery {
-            search: "admin.test".into(),
-            ..Default::default()
-        })
+        .admin_followers(serde_json::from_value(json!({"search":"admin.test"})).unwrap())
         .await
         .unwrap();
     assert_eq!(followers.total, 1);
     assert_eq!(followers.items[0].authors, ["user1", "user2"]);
-    let first = state.admin_followers(AdminQuery::default()).await.unwrap();
+    let first = state
+        .admin_followers(serde_json::from_value::<FollowerQuery>(json!({})).unwrap())
+        .await
+        .unwrap();
     assert_eq!(first.items.len(), 20);
     let second = state
-        .admin_followers(AdminQuery {
-            cursor: first.next_cursor,
-            ..Default::default()
-        })
+        .admin_followers(serde_json::from_value(json!({"cursor":first.next_cursor.as_ref().unwrap()})).unwrap())
         .await
         .unwrap();
     assert!(
