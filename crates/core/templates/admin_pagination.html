@@ -1,0 +1,6 @@
+{% if first_url.is_some() || next_url.is_some() %}
+<nav class="d-flex flex-wrap gap-2" aria-label="ページ送り">
+  {% if let Some(url) = first_url %}<a class="btn btn-outline-secondary" href="{{ url }}">先頭に戻る</a>{% endif %}
+  {% if let Some(url) = next_url %}<a class="btn btn-outline-primary" rel="next" href="{{ url }}">次のページ</a>{% endif %}
+</nav>
+{% endif %}

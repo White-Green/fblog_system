@@ -9,6 +9,110 @@ pub async fn run_all_tests(state: WorkerState) {
     test_article_provider_methods(&state).await;
     test_user_provider_methods(&state).await;
     test_reaction_methods(&state).await;
+    test_admin_read_model(&state).await;
+}
+
+async fn test_admin_read_model(state: &WorkerState) {
+    use fblog_system_core::admin::{ActivityQuery, AdminProvider, FollowerQuery};
+    assert!(serde_json::from_value::<ActivityQuery>(json!({})).is_err());
+    // Seed only the original R2 layout, without going through ingestion or a backfill.
+    let slug = "admin/nested";
+    for i in 0..25 {
+        let id = format!("https://admin.test/comments/{i:02}");
+        let body = json!({"id":id, "author_id":"https://admin.test/users/alice", "created_at":state.timestamp_now(),
+            "proceed_at":state.timestamp_now(), "content":"<p>Existing comment</p>", "raw":"{}"})
+        .to_string();
+        state.r2().put(format!("comments/{slug}/{id}"), body.clone()).execute().await.unwrap();
+        state.r2().put(format!("comments/{slug}/{id}"), body).execute().await.unwrap();
+    }
+    // Child slugs share the R2 prefix but must not leak into this article.
+    for i in 0..21 {
+        let id = format!("https://admin.test/child/{i:02}");
+        let body = json!({"id":id, "author_id":"https://admin.test/users/alice", "created_at":state.timestamp_now(),
+            "proceed_at":state.timestamp_now(), "content":"Wrong article", "raw":"{}"})
+        .to_string();
+        state.r2().put(format!("comments/{slug}/child/{id}"), body).execute().await.unwrap();
+    }
+    state
+        .r2()
+        .put(format!("comments/{slug}/!invalid"), "not JSON".to_owned())
+        .execute()
+        .await
+        .unwrap();
+    let mut params = json!({"article": slug});
+    let mut ids = HashSet::new();
+    let mut skipped = 0;
+    let mut requests = 0;
+    loop {
+        let page = state.admin_activities(serde_json::from_value(params.clone()).unwrap()).await.unwrap();
+        assert!(page.total.is_none());
+        assert!(page.scanned <= 20);
+        assert!(page.items.iter().all(|item| item.article == slug && !item.unavailable));
+        for item in page.items {
+            assert!(ids.insert(item.id));
+        }
+        skipped += page.skipped;
+        requests += 1;
+        if requests == 1 {
+            assert!(ids.is_empty());
+            assert!(page.next_cursor.is_some());
+        }
+        let Some(cursor) = page.next_cursor else {
+            break;
+        };
+        params["cursor"] = cursor.into();
+        assert!(requests < 10);
+    }
+    assert_eq!(ids.len(), 25);
+    assert_eq!(skipped, 1);
+    assert!(requests > 1);
+
+    let query: ActivityQuery = serde_json::from_value(json!({"article":"article1", "kind":"reaction"})).unwrap();
+    // The preceding test leaves a public counter of zero, but one active reaction.
+    let page = state.admin_activities(query.clone()).await.unwrap();
+    assert_eq!(page.total, Some(1));
+    assert_eq!(page.items.len(), 1);
+    assert!(!page.items[0].unavailable);
+    state.remove_reaction_by("article1", "https://actor2.test/users/actor2").await;
+    assert_eq!(state.admin_activities(query.clone()).await.unwrap().total, Some(0));
+    worker::query!(
+        state.db.as_ref(),
+        "INSERT INTO reaction_actors VALUES ('article1', 'https://admin.test/missing', 'missing')"
+    )
+    .run()
+    .await
+    .unwrap();
+    let missing = state.admin_activities(query).await.unwrap();
+    assert_eq!(missing.total, Some(1));
+    assert!(missing.items[0].unavailable);
+    assert!(missing.items[0].received_at.is_none());
+
+    for author in ["user1", "user2", "user1"] {
+        state
+            .add_follower(author, "https://admin.test/users/alice", "https://admin.test/inbox", "admin-follow")
+            .await;
+    }
+    let followers = state
+        .admin_followers(serde_json::from_value(json!({"search":"admin.test"})).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(followers.total, 1);
+    assert_eq!(followers.items[0].authors, ["user1", "user2"]);
+    let first = state
+        .admin_followers(serde_json::from_value::<FollowerQuery>(json!({})).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(first.items.len(), 20);
+    let second = state
+        .admin_followers(serde_json::from_value(json!({"cursor":first.next_cursor.as_ref().unwrap()})).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        second
+            .items
+            .iter()
+            .all(|row| first.items.iter().all(|earlier| row.actor != earlier.actor))
+    );
 }
 
 async fn test_basic_methods(state: &WorkerState) {

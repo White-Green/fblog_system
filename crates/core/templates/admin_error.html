@@ -1,0 +1,9 @@
+{% extends "admin.html" %}
+{% block title %}取得エラー{% endblock %}
+{% block content %}
+<h1 class="h2">取得エラー</h1>
+<p class="alert alert-warning">{{ message }}</p>
+{% if retry %}<a class="btn btn-primary" href="">再試行</a>{% endif %}
+<a class="btn btn-outline-secondary" href="/admin">記事一覧に戻る</a>
+<a class="btn btn-outline-secondary" href="/admin/followers">フォロワーを表示</a>
+{% endblock %}
