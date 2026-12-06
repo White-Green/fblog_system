@@ -1,0 +1,67 @@
+{% extends "admin.html" %}
+{% block title %}記事の反応{% endblock %}
+{% block content %}
+<h1 class="h2 mb-3">記事の反応</h1>
+<form class="card card-body mb-4" action="/admin" method="get">
+  <label class="form-label" for="article">記事パス</label>
+  <input class="form-control" id="article" name="article" list="articles" value="{{ article }}" required aria-describedby="article-help">
+  <div class="form-text" id="article-help">候補から選ぶか、過去の記事パスを直接入力できます。</div>
+  <datalist id="articles">
+    {% if let Some(c) = catalog %}{% for a in c.articles %}<option value="{{ a.slug }}">{{ a.title }}</option>{% endfor %}{% endif %}
+  </datalist>
+  <div class="d-flex flex-wrap gap-2 mt-3">
+    <button class="btn btn-primary" type="submit" name="kind" value="comment">コメントを表示</button>
+    <button class="btn btn-outline-primary" type="submit" name="kind" value="reaction">リアクションを表示</button>
+  </div>
+</form>
+{% if catalog.is_none() %}<p class="alert alert-warning">記事の候補を取得できませんでした。記事パスを入力して検索できます。</p>{% endif %}
+{% if let Some(page) = page %}
+  <h2 class="h4">{{ self::article_title(catalog, article) }}</h2>
+  <a href="/articles/{{ article|urlencode }}">公開記事を開く</a>
+  {% if let Some(total) = page.total %}
+    <h3 class="h5 mt-4">リアクション</h3>
+    <p class="text-body-secondary">有効なリアクション {{ total }}件中 {{ page.items.len() }}件を表示（アカウントURL順）</p>
+  {% else %}
+    <h3 class="h5 mt-4">コメント</h3>
+    <p class="text-body-secondary">保存キー順に {{ page.scanned }}件を確認し、{{ page.items.len() }}件を表示（総件数は未集計）</p>
+  {% endif %}
+  {% if page.skipped > 0 %}<p class="alert alert-warning">読み取れない保存データが {{ page.skipped }}件ありました。</p>{% endif %}
+  {% for item in page.items %}
+    <article class="card card-body mb-3">
+      {% if let Some(url) = self::http_url(item.actor) %}
+        <a class="fw-semibold" href="{{ url }}" rel="noreferrer">{{ item.actor }}</a>
+      {% else %}<strong>{{ item.actor }}</strong>{% endif %}
+      {% let plain = self::activity_text(item) %}
+      <p class="my-2">{{ plain|truncate(170) }}</p>
+      <details>
+        <summary>全文・詳細</summary>
+        <div class="my-2">{% for line in plain.lines() %}{{ line }}<br>{% endfor %}</div>
+        <dl class="mb-2">
+          <dt>受信処理日時</dt><dd>{{ self::received_at(item.received_at) }}</dd>
+          {% if let Some(time) = item.published_at %}<dt>投稿日時</dt><dd>{{ time }}</dd>{% endif %}
+          <dt>アクティビティID</dt><dd>{{ item.id }}</dd>
+        </dl>
+        {% if kind == ActivityKind::Comment %}{% if let Some(url) = self::http_url(item.id) %}
+          <a href="{{ url }}" rel="noreferrer">元投稿を開く</a>
+        {% endif %}{% endif %}
+      </details>
+    </article>
+  {% else %}
+    <p>このページに表示できる{% if kind == ActivityKind::Comment %}コメント{% else %}リアクション{% endif %}はありません。</p>
+  {% endfor %}
+  {% include "admin_pagination.html" %}
+{% else %}
+  {% if let Some(c) = catalog %}
+    <h2 class="h4">記事一覧</h2>
+    <ul class="list-group">
+      {% for a in c.articles %}
+        <li class="list-group-item">
+          <a href="{{ self::activity_url(a.slug, ActivityKind::Comment) }}">{{ a.title }}</a>
+          <div class="small text-body-secondary">{{ a.slug }}{% if !a.author.is_empty() %} · {{ self::author_name(catalog, a.author) }}{% endif %}</div>
+        </li>
+      {% else %}<li class="list-group-item">記事の候補はありません。</li>
+      {% endfor %}
+    </ul>
+  {% endif %}
+{% endif %}
+{% endblock %}
