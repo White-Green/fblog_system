@@ -1,3 +1,6 @@
+packages:
+  - crates/cloudflare_workers
+
 allowBuilds:
   esbuild: true
   sharp: true

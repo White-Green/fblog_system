@@ -16,11 +16,10 @@ impl CloudflareWorkers {
         let port = 8788; // Use a different port than the in-memory server
 
         let output = std::process::Command::new("pnpm")
-            .current_dir(workspace_dir)
+            .current_dir(&cloudflare_workers_dir)
             .arg("exec")
             .arg("wrangler")
-            .arg("--cwd")
-            .arg(&cloudflare_workers_dir)
+            .args(["--config", "wrangler.toml"])
             .args(["d1", "migrations", "apply", "BLOG_DB", "--local"])
             .stderr(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
@@ -31,11 +30,10 @@ impl CloudflareWorkers {
 
         // Start wrangler dev with the test feature enabled
         let process = std::process::Command::new("pnpm")
-            .current_dir(workspace_dir)
+            .current_dir(&cloudflare_workers_dir)
             .arg("exec")
             .arg("wrangler")
-            .arg("--cwd")
-            .arg(&cloudflare_workers_dir)
+            .args(["--config", "wrangler.toml"])
             .arg("dev")
             .arg("--port")
             .arg(port.to_string())

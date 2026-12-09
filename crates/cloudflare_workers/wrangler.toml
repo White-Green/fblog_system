@@ -1,5 +1,5 @@
 # このファイルはテスト用に用意しているものです
-# デプロイ時の設定は wrangler.template.toml にあります
+# デプロイ時の設定は cloudflare.config.ts にあります
 
 compatibility_date = "2025-06-07"
 main = "build/worker/shim.mjs"

@@ -36,10 +36,10 @@ inputs:
 outputs:
   preview_url:
     description: "Preview URL"
-    value: ${{ steps.preview.outputs.preview_url }}
+    value: ${{ steps.deploy.outputs.preview_url }}
   events_jsonl:
     description: "events.jsonl"
-    value: ${{ steps.preview.outputs.events_jsonl }}
+    value: ${{ steps.deploy.outputs.events_jsonl }}
 
 runs:
   using: "composite"
@@ -51,22 +51,9 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
 
-    - uses: ./.github/__tmp/fblog_system/deploy/cloudflare_workers/main
-      if: ${{ inputs.target == 'cloudflare_workers' && inputs.preview_name == '' }}
-      with:
-        working_dir: ${{ github.action_path }}
-        article_data_path: ${{ inputs.article_data_path }}
-        user_data_path: ${{ inputs.user_data_path }}
-        build_data_path: ${{ inputs.build_data_path }}
-        project_name: ${{ inputs.project_name }}
-        site_url: ${{ inputs.site_url }}
-        public_key_path: ${{ inputs.public_key_path }}
-        cloudflare_account_id: ${{ inputs.cloudflare_account_id }}
-        cloudflare_api_token: ${{ inputs.cloudflare_api_token }}
-
-    - id: preview
-      uses: ./.github/__tmp/fblog_system/deploy/cloudflare_workers/preview
-      if: ${{ inputs.target == 'cloudflare_workers' && inputs.preview_name != '' }}
+    - id: deploy
+      uses: ./.github/__tmp/fblog_system/deploy/cloudflare_workers
+      if: ${{ inputs.target == 'cloudflare_workers' }}
       with:
         working_dir: ${{ github.action_path }}
         preview_name: ${{ inputs.preview_name }}
