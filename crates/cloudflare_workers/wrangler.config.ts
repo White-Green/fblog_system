@@ -1,7 +1,7 @@
 import { defineWranglerConfig } from "wrangler/experimental-config";
 
 export default defineWranglerConfig(({ mode }) => ({
-  assetsDirectory: "../../dist",
+  assetsDirectory: process.env.FBLOG_ASSETS_DIR ?? "../../dist",
   types: { generate: false },
   build: {
     command: mode === "preview"

@@ -102,7 +102,8 @@ runs:
       working-directory: ${{ inputs.working_dir }}
       run: mv /tmp/fblog_system_build_cache ./target || true
 
-    - name: Build site
+    - id: deploy
+      name: Deploy site and Worker
       shell: bash
       working-directory: ${{ inputs.working_dir }}
       env:
@@ -111,31 +112,11 @@ runs:
         BUILD_DATA_PATH: ${{ inputs.build_data_path }}
         SITE_URL: ${{ inputs.site_url }}
         PUBLIC_KEY_PATH: ${{ inputs.public_key_path }}
-        MOVE_HTML_TO_RAW: ${{ inputs.preview_name == '' }}
-      run: |
-        ./deploy_scripts/build.sh "$ARTICLE_DATA_PATH" "$USER_DATA_PATH" "$BUILD_DATA_PATH" \
-          "$SITE_URL" "$PUBLIC_KEY_PATH" "$MOVE_HTML_TO_RAW"
-
-    - name: Build Worker
-      shell: bash
-      working-directory: ${{ inputs.working_dir }}/crates/cloudflare_workers
-      env:
         PROJECT_NAME: ${{ inputs.project_name }}
-        SITE_URL: ${{ inputs.site_url }}
-        WORKER_MODE: ${{ inputs.preview_name != '' && 'preview' || 'production' }}
-      run: pnpm exec cf build --mode "$WORKER_MODE"
-
-    - id: deploy
-      name: Deploy Worker
-      shell: bash
-      working-directory: ${{ inputs.working_dir }}/crates/cloudflare_workers
-      env:
+        PREVIEW_NAME: ${{ inputs.preview_name }}
         CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare_account_id }}
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare_api_token }}
-        PROJECT_NAME: ${{ inputs.project_name }}
-        SITE_URL: ${{ inputs.site_url }}
-        PREVIEW_NAME: ${{ inputs.preview_name }}
-      run: pnpm exec bash ../../deploy_scripts/cloudflare/deploy.sh
+      run: pnpm run deploy
 
     - name: Save build cache
       shell: bash
