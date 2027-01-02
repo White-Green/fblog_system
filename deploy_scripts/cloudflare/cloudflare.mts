@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
+import type { ArticleEvent } from "./validation.mts";
 
 const root = resolve(import.meta.dirname, "../..");
 export const workerDir = join(root, "crates/cloudflare_workers");
@@ -77,7 +78,7 @@ export async function connect(project: string, account_id: string) {
     runCf(["d1", "migrations", "apply", db.uuid, "--dir", join(workerDir, "migrations")]);
   }
 
-  async function sendEvents(events: unknown[], sent: number, checkpoint: (sent: number) => void) {
+  async function sendEvents(events: ArticleEvent[], sent: number, checkpoint: (sent: number) => void) {
     if (sent === events.length) return;
     const id = await queueId();
     if (!id) throw new Error("Queue not found. Run the resources phase first.");
@@ -92,7 +93,7 @@ export async function connect(project: string, account_id: string) {
   return { prepareResources, previousSnapshot, saveSnapshot, sendEvents };
 }
 
-export function publish(workDir: string, buildEnv: NodeJS.ProcessEnv, dryRun: boolean) {
+export async function publish(workDir: string, buildEnv: NodeJS.ProcessEnv, dryRun: boolean) {
   const preview = process.env.PREVIEW_NAME;
   const mode = preview ? "preview" : "production";
   runCf(["build", "--mode", mode], workerDir, buildEnv);
@@ -109,12 +110,8 @@ export function publish(workDir: string, buildEnv: NodeJS.ProcessEnv, dryRun: bo
 
   const report = join(workDir, "version.ndjson");
   runCf(upload, workerDir, { ...process.env, WRANGLER_OUTPUT_FILE_PATH: report });
-  const version = readFileSync(report, "utf8").trim().split("\n")
-    .map(line => JSON.parse(line)).find(entry => entry.type === "version-upload");
-  const url = version?.preview_alias_url;
-  if (typeof url !== "string" || !url.startsWith("https://") || /[\r\n]/.test(url)) {
-    throw new Error("cf did not return a preview alias URL");
-  }
+  const { parsePreviewUrl } = await import("./validation.mts");
+  const url = parsePreviewUrl(readFileSync(report, "utf8"));
   console.log(`Preview: ${url}`);
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `preview_url=${url}\n`);
 }

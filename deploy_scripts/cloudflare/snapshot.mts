@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { join, relative } from "node:path";
+import { type ArticleEvent, parseAuthor, parseSnapshotRow } from "./validation.mts";
 
 type Article = { author: string; hash: string };
 type Snapshot = Map<string, Article>;
@@ -13,10 +14,9 @@ export function snapshot(directory: string): Snapshot {
     const path = join(file.parentPath, file.name);
     // Include jq's trailing newline and exact JSON encoding to match snapshots already in R2.
     const canonical = execFileSync("jq", ["-cS", "del(.updated)", path], { maxBuffer: 32 * 1024 * 1024 });
-    const { attributedTo } = JSON.parse(canonical.toString());
     const slug = relative(directory, path).replace(/\.json$/, "");
     articles.set(slug, {
-      author: attributedTo.slice(attributedTo.lastIndexOf("/") + 1),
+      author: parseAuthor(canonical.toString(), path),
       hash: createHash("sha256").update(canonical).digest("hex"),
     });
   }
@@ -25,10 +25,10 @@ export function snapshot(directory: string): Snapshot {
 
 export function parseSnapshot(tsv: string): Snapshot {
   const articles: Snapshot = new Map();
-  for (const line of tsv.split("\n")) {
+  for (const [index, line] of tsv.split("\n").entries()) {
     if (!line) continue;
-    const [slug, author, hash] = line.split("\t");
-    if (!slug || author === undefined || !hash) throw new Error("Invalid article snapshot in R2");
+    const [slug, author, hash] = parseSnapshotRow(line, index + 1);
+    if (articles.has(slug)) throw new Error(`Duplicate slug in R2 article snapshot line ${index + 1}`);
     articles.set(slug, { author, hash });
   }
   return articles;
@@ -42,7 +42,7 @@ export function serializeSnapshot(articles: Snapshot): string {
 }
 
 export function diff(before: Snapshot, after: Snapshot) {
-  const events = [];
+  const events: ArticleEvent[] = [];
   for (const slug of [...new Set([...before.keys(), ...after.keys()])].sort()) {
     const previous = before.get(slug);
     const current = after.get(slug);

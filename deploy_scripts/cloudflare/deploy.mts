@@ -5,12 +5,13 @@ import {
   appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
   rmSync, statSync, writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { constants, zstdCompressSync } from "node:zlib";
 import { cfPath, connect, publish, workerDir } from "./cloudflare.mts";
-import { diff, parseSnapshot, serializeSnapshot, snapshot } from "./snapshot.mts";
+import type { Delivery } from "./validation.mts";
 
 const prepare = ["build-worker", "resources"];
 const release = ["build-site", "diff", "publish", "enqueue"];
@@ -113,7 +114,6 @@ function buildSite() {
   writeFileSync(join(site, "url"), env.SITE_URL);
 }
 
-type Delivery = { project: string; account: string; base: string; published: boolean; sent: number };
 const account = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || "";
 
 function saveDelivery(state: Delivery) {
@@ -122,8 +122,9 @@ function saveDelivery(state: Delivery) {
   renameSync(temporary, stateFile);
 }
 
-function readDelivery(): Delivery {
-  const state: Delivery = JSON.parse(readFileSync(stateFile, "utf8"));
+async function readDelivery() {
+  const { parseDelivery } = await import("./validation.mts");
+  const state = parseDelivery(readFileSync(stateFile, "utf8"));
   if (state.project !== required("PROJECT_NAME") || state.account !== account) {
     throw new Error("The article diff belongs to a different Cloudflare account or project.");
   }
@@ -144,6 +145,7 @@ async function calculateDiff() {
   const project = required("PROJECT_NAME");
   const articleDir = join(assets, "raw__/articles/ap");
   mkdirSync(articleDir, { recursive: true });
+  const { diff, parseSnapshot, serializeSnapshot, snapshot } = await import("./snapshot.mts");
   const current = snapshot(articleDir);
   const cloud = await connect(project, account);
   const before = await cloud.previousSnapshot();
@@ -158,27 +160,28 @@ async function calculateDiff() {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `events_jsonl=${eventsFile}\n`);
 }
 
-function publishSite() {
+async function publishSite() {
   required("PROJECT_NAME");
   if (!existsSync(entrypoint)) throw new Error("Run build-worker before publish.");
   if (!existsSync(assets)) throw new Error("Run build-site before publish.");
   if (readFileSync(join(site, "url"), "utf8") !== siteUrl()) {
     throw new Error("SITE_URL changed. Run build-site again.");
   }
-  const delivery = !dryRun && existsSync(stateFile) ? readDelivery() : undefined;
-  publish(workDir, { ...buildEnv, FBLOG_ASSETS_DIR: assets, FBLOG_WORKER_ENTRYPOINT: entrypoint }, dryRun);
+  const delivery = !dryRun && existsSync(stateFile) ? await readDelivery() : undefined;
+  await publish(workDir, { ...buildEnv, FBLOG_ASSETS_DIR: assets, FBLOG_WORKER_ENTRYPOINT: entrypoint }, dryRun);
   if (delivery && !preview) saveDelivery({ ...delivery, published: true });
 }
 
 async function enqueue() {
   if (!existsSync(stateFile)) throw new Error("Run diff and publish before enqueue.");
-  const state = readDelivery();
+  const state = await readDelivery();
   if (!state.published) throw new Error("Run publish successfully before enqueue.");
+  const { parseEvents } = await import("./validation.mts");
+  const events = parseEvents(readFileSync(eventsFile, "utf8"), state.sent);
   const cloud = await connect(state.project, account);
   if (hash(await cloud.previousSnapshot()) !== state.base) {
     throw new Error("The R2 snapshot has changed since diff. Refusing to enqueue stale events.");
   }
-  const events = readFileSync(eventsFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
   await cloud.sendEvents(events, state.sent, sent => saveDelivery({ ...state, sent }));
   await cloud.saveSnapshot(nextSnapshot);
   rmSync(stateFile);
@@ -193,13 +196,24 @@ const commands: Record<string, () => void | Promise<void>> = {
   enqueue,
 };
 
+// A parent repository can update the submodule while keeping its old node_modules.
+// Check the pinned versions using only Node built-ins, before loading any packages.
+const require = createRequire(import.meta.url);
+function installed(directory: string, name: string) {
+  const manifest = join(directory, "node_modules", name, "package.json");
+  return existsSync(manifest)
+    && require(manifest).version === require(join(directory, "package.json")).devDependencies[name];
+}
+
 try {
   const needsCf = phases.includes("resources") || phases.includes("publish");
   const needsSdk = phases.some(phase => ["resources", "diff", "enqueue"].includes(phase));
+  const needsValidation = phases.some(phase => ["diff", "publish", "enqueue"].includes(phase));
   if (
     phases.includes("build-site")
-    || (needsCf && !existsSync(cfPath))
-    || (needsSdk && !existsSync(join(root, "node_modules/cloudflare")))
+    || (needsCf && (!existsSync(cfPath) || !installed(workerDir, "cf")))
+    || (needsSdk && !installed(root, "cloudflare"))
+    || (needsValidation && !installed(root, "valibot"))
   ) {
     execFileSync("pnpm", ["install", "--frozen-lockfile", "--yes"], { cwd: root, env: buildEnv, stdio: "inherit" });
   }

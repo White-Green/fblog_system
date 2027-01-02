@@ -13,9 +13,14 @@ async function fixture(t: TestContext, api: RequestListener) {
   t.after(() => rmSync(caller, { recursive: true, force: true }));
   const root = join(caller, "fblog_system");
   cpSync(import.meta.dirname, join(root, "deploy_scripts/cloudflare"), { recursive: true });
+  cpSync(join(import.meta.dirname, "../../package.json"), join(root, "package.json"));
   symlinkSync(join(import.meta.dirname, "../../node_modules"), join(root, "node_modules"), "dir");
-  const bin = join(root, "crates/cloudflare_workers/node_modules/.bin");
+  const worker = join(root, "crates/cloudflare_workers");
+  const source = join(import.meta.dirname, "../../crates/cloudflare_workers");
+  const bin = join(worker, "node_modules/.bin");
   mkdirSync(bin, { recursive: true });
+  cpSync(join(source, "package.json"), join(worker, "package.json"));
+  symlinkSync(join(source, "node_modules/cf"), join(worker, "node_modules/cf"), "dir");
   writeFileSync(join(bin, "cf"), `#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args[0] === "build") process.exit(0);
@@ -137,4 +142,16 @@ test("split releases only enqueue a published diff and resume from the last acce
   await assert.rejects(run("enqueue"), /Run diff and publish/);
   await run("diff");
   assert.equal(readFileSync(join(output, "site/events.jsonl"), "utf8"), "");
+});
+
+test("a corrupt event after the first batch stops enqueue before any Cloudflare requests", async t => {
+  const { run, output } = await fixture(t, () => assert.fail("Unexpected Cloudflare request"));
+  const site = join(output, "site");
+  mkdirSync(site, { recursive: true });
+  writeFileSync(join(site, "delivery.json"), JSON.stringify({
+    project: "blog", account: "account", base: "a".repeat(64), published: true, sent: 0,
+  }));
+  const valid = '{"event_type":"DeliveryNewArticleToAll","slug":"post"}\n';
+  writeFileSync(join(site, "events.jsonl"), valid.repeat(50) + '{"event_type":"DeliveryDeleteArticleToAll","slug":"old"}\n');
+  await assert.rejects(run("enqueue"), /events.jsonl line 51 at author/);
 });

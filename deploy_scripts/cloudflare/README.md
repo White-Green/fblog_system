@@ -57,7 +57,9 @@ CLOUDFLARE_ACCOUNT_ID="$cf_account_id" CLOUDFLARE_API_TOKEN="$cf_api_token" \
 
 ## 実行環境
 
-Node.js 26 とプロジェクト指定の pnpm を使います。Node の依存パッケージは必要に応じてロックファイルからインストールします。`build-worker` には Rust の `wasm32-unknown-unknown` ターゲットと `Cargo.toml` 指定の `worker-build`、`diff` には `jq` が必要です。
+Node.js 26 とプロジェクト指定の pnpm を使います。サブモジュール更新後に古い `cf`、`cloudflare`、`valibot` が残っていても、各コマンドで必要なパッケージのバージョンを確認し、ロックファイルからインストールします。`build-worker` には Rust の `wasm32-unknown-unknown` ターゲットと `Cargo.toml` 指定の `worker-build`、`diff` には `jq` が必要です。
+
+記事の著者、R2 のスナップショット、`delivery.json`、`events.jsonl`、プレビュー URL は Valibot で検証します。`enqueue` は送信前に全行を検証するので、後半の行に不備があっても途中まで送信されることはありません。エラーには該当する行番号や項目名を表示します。
 
 | 環境変数 | 用途 |
 | --- | --- |
