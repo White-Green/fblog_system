@@ -1,84 +1,95 @@
-import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, closeSync, openSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 
-// Resource commands must work before the site URL and Worker config are available.
 const root = resolve(import.meta.dirname, "../..");
 export const workerDir = join(root, "crates/cloudflare_workers");
-const cf = join(workerDir, "node_modules/.bin/cf");
+export const cfPath = join(workerDir, "node_modules/.bin/cf");
 const snapshotKey = "article_snapshot_zst";
+const noSuchBucket = 10006;
+const noSuchObject = 10007;
 
 function runCf(args: string[], cwd = root, env = process.env) {
-  execFileSync(cf, args, { cwd, env, stdio: "inherit" });
+  execFileSync(cfPath, args, { cwd, env, stdio: "inherit" });
 }
 
-function cfJson<T>(...args: string[]): T {
-  return JSON.parse(execFileSync(cf, args, {
-    cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
-  }));
-}
+export async function connect(project: string, account_id: string) {
+  if (!account_id) throw new Error("CLOUDFLARE_ACCOUNT_ID is required");
+  const apiToken = process.env.CLOUDFLARE_API_TOKEN || process.env.CF_API_TOKEN;
+  if (!apiToken) throw new Error("CLOUDFLARE_API_TOKEN is required");
 
-// Only an explicit missing bucket (10006) or object (10007) means "first deploy".
-function r2Exists(args: string[], stdout: number | "ignore", missing: RegExp) {
-  const result = spawnSync(cf, ["r2", ...args], {
-    cwd: root, encoding: "utf8", stdio: ["ignore", stdout, "pipe"],
-  });
-  if (result.error) throw result.error;
-  if (result.status === 0) return true;
-  if (result.stderr.includes("404 Not Found") && missing.test(result.stderr)) return false;
-  throw new Error(`Cannot read R2: ${result.stderr}`);
-}
-
-export function previousSnapshot(project: string, workDir: string): string {
-  const path = join(workDir, "previous.zst");
-  const file = openSync(path, "w");
-  try {
-    const args = ["objects", "get", snapshotKey, "--bucket-name", `${project}-blog-bucket`];
-    if (!r2Exists(args, file, /\[(10006|10007)\]/)) return "";
-  } finally {
-    closeSync(file);
-  }
-  return zstdDecompressSync(readFileSync(path)).toString();
-}
-
-export function saveSnapshot(project: string, file: string) {
-  runCf(["r2", "objects", "put", snapshotKey, "--bucket-name", `${project}-blog-bucket`, "--file", file]);
-}
-
-function queueId(name: string): string | undefined {
-  type Queue = { queue_name: string; queue_id: string };
-  for (let page = 1; ; page++) {
-    const queues = cfJson<Queue[]>("queues", "list", "--per-page", "100", "--page", String(page));
-    const match = queues.find(queue => queue.queue_name === name);
-    if (match) return match.queue_id;
-    if (queues.length < 100) return undefined;
-  }
-}
-
-export function prepareResources(project: string) {
-  type Database = { name: string; uuid: string };
-  const name = `${project}-blog-db`;
-  const existing = cfJson<Database[]>("d1", "list", "--name", name).find(db => db.name === name);
-  const db = existing ?? cfJson<Database>("d1", "create", "--name", name);
+  // Direct invocations can start before deploy.mts has installed dependencies.
+  const { default: Cloudflare, NotFoundError } = await import("cloudflare");
+  const client = new Cloudflare({ apiToken });
   const bucket = `${project}-blog-bucket`;
-  if (!r2Exists(["buckets", "get", bucket], "ignore", /\[10006\]/)) {
-    runCf(["r2", "buckets", "create", "--name", bucket]);
-  }
+  const snapshotBucket = { account_id, bucket_name: bucket };
   const queue = `${project}-job-queue`;
-  if (!queueId(queue)) runCf(["queues", "create", "--queue-name", queue]);
-  runCf(["d1", "migrations", "apply", db.uuid, "--dir", join(workerDir, "migrations")]);
-}
 
-export function sendEvents(project: string, events: unknown[], sent: number, checkpoint: (sent: number) => void) {
-  if (sent === events.length) return;
-  const id = queueId(`${project}-job-queue`);
-  if (!id) throw new Error("Queue not found. Run the resources phase first.");
-  for (let i = sent; i < events.length; i += 50) {
-    const messages = events.slice(i, i + 50).map(body => ({ body, content_type: "json" }));
-    runCf(["queues", "messages", "bulk-push", "--queue-id", id, "--messages", JSON.stringify(messages)]);
-    checkpoint(i + messages.length);
+  function missing(error: unknown, ...codes: number[]) {
+    return error instanceof NotFoundError
+      && error.errors.some(({ code }) => code !== undefined && codes.includes(code));
   }
+
+  async function previousSnapshot() {
+    try {
+      const response = await client.r2.buckets.objects.get(snapshotKey, snapshotBucket);
+      return zstdDecompressSync(await response.arrayBuffer()).toString();
+    } catch (error) {
+      if (missing(error, noSuchBucket, noSuchObject)) return "";
+      throw error;
+    }
+  }
+
+  async function saveSnapshot(file: string) {
+    await client.r2.buckets.objects.upload(snapshotKey, readFileSync(file), snapshotBucket);
+  }
+
+  async function queueId() {
+    for await (const item of client.queues.list({ account_id, page: 1, per_page: 100 })) {
+      if (item.queue_name === queue) {
+        if (!item.queue_id) throw new Error(`Missing queue ID for ${queue}`);
+        return item.queue_id;
+      }
+    }
+  }
+
+  async function getOrCreateDatabase() {
+    const name = `${project}-blog-db`;
+    for await (const db of client.d1.database.list({ account_id, name })) {
+      if (db.name === name) return db;
+    }
+    return client.d1.database.create({ account_id, name });
+  }
+
+  async function prepareResources() {
+    const db = await getOrCreateDatabase();
+    if (!db.uuid) throw new Error(`Missing database ID for ${project}-blog-db`);
+    try {
+      await client.r2.buckets.get(bucket, { account_id });
+    } catch (error) {
+      if (!missing(error, noSuchBucket)) throw error;
+      await client.r2.buckets.create({ account_id, name: bucket });
+    }
+    if (!(await queueId())) {
+      await client.queues.create({ account_id, queue_name: queue });
+    }
+    runCf(["d1", "migrations", "apply", db.uuid, "--dir", join(workerDir, "migrations")]);
+  }
+
+  async function sendEvents(events: unknown[], sent: number, checkpoint: (sent: number) => void) {
+    if (sent === events.length) return;
+    const id = await queueId();
+    if (!id) throw new Error("Queue not found. Run the resources phase first.");
+    for (let i = sent; i < events.length; i += 50) {
+      const messages = events.slice(i, i + 50).map(body => ({ body, content_type: "json" as const }));
+      // A lost response may mean the queue already accepted this batch.
+      await client.queues.messages.bulkPush(id, { account_id, messages }, { maxRetries: 0 });
+      checkpoint(i + messages.length);
+    }
+  }
+
+  return { prepareResources, previousSnapshot, saveSnapshot, sendEvents };
 }
 
 export function publish(workDir: string, buildEnv: NodeJS.ProcessEnv, dryRun: boolean) {

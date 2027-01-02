@@ -8,6 +8,8 @@ PREVIEW_NAME=pr-123 pnpm run deploy
 pnpm run deploy --dry-run
 ```
 
+D1・R2・Queues の検索と作成、R2 の記事スナップショットの読み書き、Queue へのイベント送信には公式 TypeScript SDK `cloudflare` を使います。`cf` CLI は D1 マイグレーション、Worker のビルド、本番公開とプレビュー作成を担当します。`diff` と `enqueue` は単独で実行すると `cf` を起動しません。
+
 ## 親リポジトリから直接実行する
 
 `fblog_system` をサブモジュールとして使う場合、親リポジトリの作業ディレクトリから `deploy.mts` を呼び出せます。次の例では `PROJECT_NAME` と `SITE_URL` を親側で設定し、Cloudflare の認証情報をデプロイ時にだけ渡します。
@@ -49,7 +51,9 @@ CLOUDFLARE_ACCOUNT_ID="$cf_account_id" CLOUDFLARE_API_TOKEN="$cf_api_token" \
 "$deploy" publish enqueue
 ```
 
-`publish` 単独でも公開できます。通知する場合は同じサイトに対して `diff`、`publish`、`enqueue` の順に実行してください。送信や R2 への保存が失敗したら、同じ成果物で `"$deploy" enqueue` を再実行すると、受理済みとして記録されたバッチをスキップします。`build-site` や `diff` をやり直すと送信位置もリセットされます。差分計算後に R2 の内容が変わった場合は、古い差分の送信を中止します。
+`publish` 単独でも公開できます。通知する場合は同じサイトに対して `diff`、`publish`、`enqueue` の順に実行してください。差分計算後に R2 の内容が変わった場合は、古い差分の送信を中止します。
+
+送信や R2 への保存が失敗したら、同じ成果物で `"$deploy" enqueue` を再実行すると、受理済みとして記録されたバッチをスキップします。Queue への送信では SDK の自動リトライを無効にしています。Queue が受理した後、進捗を記録する前に通信や処理が途切れた場合は、再実行時にそのバッチが重複する可能性があります。`build-site` や `diff` をやり直すと送信位置もリセットされます。
 
 ## 実行環境
 
@@ -64,7 +68,7 @@ Node.js 26 とプロジェクト指定の pnpm を使います。Node の依存�
 | `BUILD_DATA_PATH` | ビルド済みサイトの入力ディレクトリ。既定値は `public` |
 | `DEPLOY_DIR` | ステップ間で共有する成果物の保存先。既定値はリポジトリ直下の `.fblog-deploy` |
 | `PREVIEW_NAME` | プレビューのエイリアス。省略すると本番用 |
-| `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN` | Cloudflare にアクセスする際の認証情報 |
+| `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN` | `resources`、`diff`、`enqueue` で SDK が使用。公開時には `cf` も使用 |
 
 プレビューでは全ステップに同じ `PREVIEW_NAME` を指定します。`resources` と `enqueue` はスキップし、`publish` はエイリアス付きのバージョンを作成します。`--dry-run` では `resources`、`diff`、`enqueue` をスキップして、Cloudflare の認証情報なしで公開設定を検証できます。
 

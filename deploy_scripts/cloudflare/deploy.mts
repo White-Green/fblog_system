@@ -9,9 +9,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { constants, zstdCompressSync } from "node:zlib";
-import {
-  prepareResources, previousSnapshot, publish, saveSnapshot, sendEvents, workerDir,
-} from "./cloudflare.mts";
+import { cfPath, connect, publish, workerDir } from "./cloudflare.mts";
 import { diff, parseSnapshot, serializeSnapshot, snapshot } from "./snapshot.mts";
 
 const prepare = ["build-worker", "resources"];
@@ -136,13 +134,19 @@ function hash(tsv: string) {
   return createHash("sha256").update(tsv).digest("hex");
 }
 
-function calculateDiff() {
+async function prepareResources() {
+  const cloud = await connect(required("PROJECT_NAME"), account);
+  await cloud.prepareResources();
+}
+
+async function calculateDiff() {
   if (!existsSync(assets)) throw new Error("Run build-site before diff.");
   const project = required("PROJECT_NAME");
   const articleDir = join(assets, "raw__/articles/ap");
   mkdirSync(articleDir, { recursive: true });
   const current = snapshot(articleDir);
-  const before = previousSnapshot(project, workDir);
+  const cloud = await connect(project, account);
+  const before = await cloud.previousSnapshot();
   const events = diff(parseSnapshot(before), current);
   rmSync(stateFile, { force: true });
   writeFileSync(eventsFile, events.map(event => JSON.stringify(event) + "\n").join(""));
@@ -166,22 +170,23 @@ function publishSite() {
   if (delivery && !preview) saveDelivery({ ...delivery, published: true });
 }
 
-function enqueue() {
+async function enqueue() {
   if (!existsSync(stateFile)) throw new Error("Run diff and publish before enqueue.");
   const state = readDelivery();
   if (!state.published) throw new Error("Run publish successfully before enqueue.");
-  if (hash(previousSnapshot(state.project, workDir)) !== state.base) {
+  const cloud = await connect(state.project, account);
+  if (hash(await cloud.previousSnapshot()) !== state.base) {
     throw new Error("The R2 snapshot has changed since diff. Refusing to enqueue stale events.");
   }
   const events = readFileSync(eventsFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
-  sendEvents(state.project, events, state.sent, sent => saveDelivery({ ...state, sent }));
-  saveSnapshot(state.project, nextSnapshot);
+  await cloud.sendEvents(events, state.sent, sent => saveDelivery({ ...state, sent }));
+  await cloud.saveSnapshot(nextSnapshot);
   rmSync(stateFile);
 }
 
-const commands: Record<string, () => void> = {
+const commands: Record<string, () => void | Promise<void>> = {
   "build-worker": buildWorker,
-  resources: () => prepareResources(required("PROJECT_NAME")),
+  resources: prepareResources,
   "build-site": buildSite,
   diff: calculateDiff,
   publish: publishSite,
@@ -189,13 +194,18 @@ const commands: Record<string, () => void> = {
 };
 
 try {
-  const needsCf = phases.some(phase => phase !== "build-worker" && phase !== "build-site");
-  if (phases.includes("build-site") || (needsCf && !existsSync(join(workerDir, "node_modules/.bin/cf")))) {
+  const needsCf = phases.includes("resources") || phases.includes("publish");
+  const needsSdk = phases.some(phase => ["resources", "diff", "enqueue"].includes(phase));
+  if (
+    phases.includes("build-site")
+    || (needsCf && !existsSync(cfPath))
+    || (needsSdk && !existsSync(join(root, "node_modules/cloudflare")))
+  ) {
     execFileSync("pnpm", ["install", "--frozen-lockfile", "--yes"], { cwd: root, env: buildEnv, stdio: "inherit" });
   }
   for (const phase of phases) {
     console.log(`[deploy] ${phase} (${mode})`);
-    commands[phase]();
+    await commands[phase]();
   }
 } finally {
   rmSync(workDir, { recursive: true, force: true });

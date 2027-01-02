@@ -1,39 +1,116 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type RequestListener } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { buffer } from "node:stream/consumers";
+import test, { type TestContext } from "node:test";
+import { promisify } from "node:util";
 
-test("split releases only enqueue a published diff and resume from the last accepted batch", t => {
+async function fixture(t: TestContext, api: RequestListener) {
   const caller = mkdtempSync(join(tmpdir(), "fblog-release-"));
   t.after(() => rmSync(caller, { recursive: true, force: true }));
   const root = join(caller, "fblog_system");
-  const scripts = join(root, "deploy_scripts/cloudflare");
-  cpSync(import.meta.dirname, scripts, { recursive: true });
+  cpSync(import.meta.dirname, join(root, "deploy_scripts/cloudflare"), { recursive: true });
+  symlinkSync(join(import.meta.dirname, "../../node_modules"), join(root, "node_modules"), "dir");
   const bin = join(root, "crates/cloudflare_workers/node_modules/.bin");
   mkdirSync(bin, { recursive: true });
   writeFileSync(join(bin, "cf"), `#!/usr/bin/env node
-const { appendFileSync } = require("node:fs");
-const [group, action, verb, ...args] = process.argv.slice(2);
-if (group === "r2" && verb === "get") {
-  console.error("404 Not Found [10007]");
-  process.exit(1);
-}
-if (group === "deploy" && process.env.FAIL_UPLOAD) process.exit(1);
-if (group === "queues" && action === "list") {
-  console.log('[{"queue_name":"blog-job-queue","queue_id":"1"}]');
-}
-if (verb === "bulk-push") {
-  const batch = JSON.parse(args[args.indexOf("--messages") + 1]);
-  if (batch.length === 1 && process.env.FAIL_LAST) process.exit(1);
-  appendFileSync(process.env.LOG, batch.length + " ");
-}
-if (group === "r2" && verb === "put") appendFileSync(process.env.LOG, "saved");
+const args = process.argv.slice(2);
+if (args[0] === "build") process.exit(0);
+if (args[0] === "deploy") process.exit(process.env.FAIL_UPLOAD ? 1 : 0);
+if (args.slice(0, 4).join(" ") === "d1 migrations apply db-id") process.exit(0);
+throw new Error("Unexpected cf command: " + args.join(" "));
 `, { mode: 0o755 });
 
-  const log = join(root, "sent");
-  const output = join(caller, "artifacts/production");
+  // Exercise the installed SDK, including binary responses, pagination and API errors.
+  const server = createServer((req, res) => {
+    assert.equal(req.headers.authorization, "Bearer test-token");
+    res.setHeader("content-type", "application/json");
+    api(req, res);
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const baseURL = `http://127.0.0.1:${address.port}`;
+
+  function run(phase: string, overrides: NodeJS.ProcessEnv = {}) {
+    return promisify(execFile)("./fblog_system/deploy_scripts/cloudflare/deploy.mts", [phase], {
+      cwd: caller, env: {
+        PATH: process.env.PATH, PROJECT_NAME: "blog", SITE_URL: "blog.test", DEPLOY_DIR: "artifacts",
+        CLOUDFLARE_BASE_URL: baseURL, CLOUDFLARE_ACCOUNT_ID: "account", CLOUDFLARE_API_TOKEN: "test-token",
+        ...overrides,
+      },
+    });
+  }
+
+  return { run, output: join(caller, "artifacts/production") };
+}
+
+test("resources creates missing resources once and only runs migrations through cf", async t => {
+  const db = { name: "blog-blog-db", uuid: "db-id" };
+  const bucket = { name: "blog-blog-bucket" };
+  const queue = { queue_name: "blog-job-queue", queue_id: "queue-id" };
+  const created = new Map<string, unknown>();
+  const { run } = await fixture(t, async (req, res) => {
+    const path = req.url!.split("?")[0];
+    if (req.method === "POST") {
+      assert.ok(!created.has(path), `Duplicate creation at ${path}`);
+      created.set(path, JSON.parse((await buffer(req)).toString()));
+      const result = path.endsWith("/database") ? db : path.endsWith("/queues") ? queue : bucket;
+      return res.end(JSON.stringify({ result }));
+    }
+    if (path === "/accounts/account/r2/buckets/blog-blog-bucket") {
+      if (!created.has("/accounts/account/r2/buckets")) return res.writeHead(404).end('{"errors":[{"code":10006}]}');
+      return res.end(JSON.stringify({ result: bucket }));
+    }
+    const item = path === "/accounts/account/d1/database" ? db : queue;
+    res.end(JSON.stringify({ result: created.has(path) ? [item] : [] }));
+  });
+
+  await run("resources");
+  await run("resources");
+  assert.deepEqual(Object.fromEntries(created), {
+    "/accounts/account/d1/database": { name: db.name },
+    "/accounts/account/r2/buckets": bucket,
+    "/accounts/account/queues": { queue_name: queue.queue_name },
+  });
+});
+
+test("split releases only enqueue a published diff and resume from the last accepted batch", async t => {
+  const batches: number[] = [];
+  let saved: Buffer | undefined;
+  let missingCode = 10000;
+  let failSave = true;
+  const { run, output } = await fixture(t, async (req, res) => {
+    const url = new URL(req.url!, "http://localhost");
+    if (url.pathname === "/accounts/account/r2/buckets/blog-blog-bucket/objects/article_snapshot_zst") {
+      if (req.method === "PUT") {
+        if (failSave) return res.writeHead(403).end('{"errors":[{"code":10000}]}');
+        saved = await buffer(req);
+        return res.end('{"result":{}}');
+      }
+      if (!saved) return res.writeHead(404).end(JSON.stringify({ errors: [{ code: missingCode }] }));
+      return res.writeHead(200, { "content-type": "application/octet-stream" }).end(saved);
+    }
+    if (url.pathname === "/accounts/account/queues") {
+      if (url.searchParams.get("page") === "2") {
+        return res.end('{"result":[{"queue_name":"blog-job-queue","queue_id":"queue-id"}]}');
+      }
+      return res.end('{"result":[{"queue_name":"other"}]}');
+    }
+    if (url.pathname === "/accounts/account/queues/queue-id/messages/batch") {
+      const { messages } = JSON.parse((await buffer(req)).toString());
+      assert.equal(messages[0].content_type, "json");
+      assert.equal(messages[0].body.event_type, "DeliveryNewArticleToAll");
+      batches.push(messages.length);
+      if (batches.length === 2) return res.writeHead(503).end('{"errors":[{"code":1}]}');
+      return res.end('{"result":{}}');
+    }
+    res.writeHead(400).end();
+  });
   const articles = join(output, "site/dist/raw__/articles/ap");
   mkdirSync(articles, { recursive: true });
   mkdirSync(join(output, "build/worker"), { recursive: true });
@@ -43,27 +120,21 @@ if (group === "r2" && verb === "put") appendFileSync(process.env.LOG, "saved");
     writeFileSync(join(articles, `${i}.json`), '{"attributedTo":"https://blog.test/users/alice"}');
   }
 
-  function run(phase: string, overrides: NodeJS.ProcessEnv = {}) {
-    return spawnSync("./fblog_system/deploy_scripts/cloudflare/deploy.mts", [phase], {
-      cwd: caller, encoding: "utf8",
-      env: {
-        PATH: process.env.PATH, LOG: log, PROJECT_NAME: "blog", SITE_URL: "blog.test",
-        DEPLOY_DIR: "artifacts", ...overrides,
-      },
-    });
-  }
-
-  const changes = run("diff");
-  assert.equal(changes.status, 0, changes.stderr);
-  assert.notEqual(run("publish", { FAIL_UPLOAD: "1" }).status, 0);
-  assert.match(run("enqueue").stderr, /Run publish successfully/);
-  const published = run("publish");
-  assert.equal(published.status, 0, published.stderr);
-  assert.match(run("enqueue", { PROJECT_NAME: "another" }).stderr, /different Cloudflare account or project/);
-  assert.notEqual(run("enqueue", { FAIL_LAST: "1" }).status, 0);
-  assert.equal(readFileSync(log, "utf8"), "50 ");
-  const retry = run("enqueue");
-  assert.equal(retry.status, 0, retry.stderr);
-  assert.equal(readFileSync(log, "utf8"), "50 1 saved");
-  assert.match(run("enqueue").stderr, /Run diff and publish/);
+  await assert.rejects(run("diff"), /10000/);
+  missingCode = 10007;
+  await run("diff");
+  await assert.rejects(run("publish", { FAIL_UPLOAD: "1" }));
+  await assert.rejects(run("enqueue"), /Run publish successfully/);
+  await run("publish");
+  await assert.rejects(run("enqueue", { PROJECT_NAME: "another" }), /different Cloudflare account or project/);
+  await assert.rejects(run("enqueue"), /503/);
+  assert.deepEqual(batches, [50, 1]);
+  await assert.rejects(run("enqueue"), /403/);
+  failSave = false;
+  await run("enqueue");
+  assert.deepEqual(batches, [50, 1, 1]);
+  assert.deepEqual(saved, readFileSync(join(output, "site/next.zst")));
+  await assert.rejects(run("enqueue"), /Run diff and publish/);
+  await run("diff");
+  assert.equal(readFileSync(join(output, "site/events.jsonl"), "utf8"), "");
 });
