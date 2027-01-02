@@ -2,7 +2,7 @@ import {glob} from 'astro/loaders';
 import {defineCollection, z} from 'astro:content';
 
 const articles = defineCollection({
-    loader: glob({base: './contents/articles', pattern: '**/*.md'}),
+    loader: glob({base: process.env.FBLOG_ARTICLES_URL ?? './contents/articles', pattern: '**/*.md'}),
     schema: z.object({
         title: z.string().optional(),
         description: z.string().optional(),
@@ -14,7 +14,7 @@ const articles = defineCollection({
 });
 
 const users = defineCollection({
-    loader: glob({base: './contents/users', pattern: '**/*.yml'}),
+    loader: glob({base: process.env.FBLOG_USERS_URL ?? './contents/users', pattern: '**/*.yml'}),
     schema: z.object({
         name: z.string(),
         bio: z.string(),

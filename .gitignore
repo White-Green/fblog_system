@@ -16,7 +16,5 @@
 !/pnpm-workspace.yaml
 !/renovate.json5
 !/rustfmt.toml
-!/snapshot.sh
-!/snapshot_diff.sh
 !/taplo.toml
 !/tsconfig.json

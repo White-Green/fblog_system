@@ -1,6 +1,6 @@
 use reqwest::Client;
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 pub struct CloudflareWorkers {
@@ -15,34 +15,22 @@ impl CloudflareWorkers {
         let cloudflare_workers_dir = workspace_dir.join("crates").join("cloudflare_workers");
         let port = 8788; // Use a different port than the in-memory server
 
-        let output = std::process::Command::new("pnpm")
-            .current_dir(workspace_dir)
-            .arg("exec")
-            .arg("wrangler")
-            .arg("--cwd")
-            .arg(&cloudflare_workers_dir)
-            .args(["d1", "migrations", "apply", "BLOG_DB", "--local"])
-            .stderr(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stdin(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+        // cf requires a UUID even for local migrations. Use the same ID for the dev binding.
+        let database_id = "00000000-0000-4000-8000-000000000001";
+        let cf = || {
+            let mut command = Command::new("pnpm");
+            command
+                .current_dir(&cloudflare_workers_dir)
+                .args(["exec", "cf", "--mode", "test"])
+                .env("FBLOG_TEST_DB_ID", database_id)
+                .stdin(Stdio::null());
+            command
+        };
+        let status = cf().args(["d1", "migrations", "apply", database_id, "--local"]).status().unwrap();
+        assert!(status.success(), "cf d1 migrations apply exited with status {status}");
 
-        // Start wrangler dev with the test feature enabled
-        let process = std::process::Command::new("pnpm")
-            .current_dir(workspace_dir)
-            .arg("exec")
-            .arg("wrangler")
-            .arg("--cwd")
-            .arg(&cloudflare_workers_dir)
-            .arg("dev")
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--local")
-            .stderr(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::inherit())
-            .stdin(std::process::Stdio::null())
+        let process = cf()
+            .args(["dev", "--", "--port", &port.to_string(), "--local", "--inspector-port", "0"])
             .spawn()
             .unwrap();
 
@@ -50,15 +38,13 @@ impl CloudflareWorkers {
     }
 
     pub async fn server_started(&mut self) -> bool {
+        if let Some(code) = self.process.try_wait().unwrap() {
+            panic!("cf dev exited with status {code}");
+        }
         if let Ok(Ok(response)) =
             tokio::time::timeout(Duration::from_secs(1), self.client.get(format!("http://localhost:{}/", self.port)).send()).await
         {
-            if response.status().is_success() {
-                return true;
-            }
-            if let Some(code) = self.process.try_wait().unwrap() {
-                panic!("wrangler dev exited with status {code}");
-            }
+            return response.status().is_success();
         }
         false
     }
