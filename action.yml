@@ -4,46 +4,36 @@ inputs:
   target:
     description: "Deployment target"
     required: true
-  phase:
-    description: "all, prepare, release, resources, build-worker, build-site, diff, publish or enqueue"
-    required: false
-    default: "all"
-  deploy_dir:
-    description: "Directory for sharing build artifacts and article changes between phases"
-    required: false
   preview_name:
     description: "Preview name for preview deployment"
     required: false
   article_data_path:
     description: "Path to article data"
-    required: false
+    required: true
   user_data_path:
     description: "Path to user data"
-    required: false
+    required: true
   build_data_path:
     description: "Path to prebuilt site data"
-    required: false
+    required: true
   project_name:
     description: "Project Name"
-    required: false
+    required: true
   site_url:
     description: "Base URL"
-    required: false
+    required: true
   public_key_path:
     description: "Path to public key pem"
-    required: false
+    required: true
 
   cloudflare_account_id:
     description: "Cloudflare account id"
-    required: false
+    required: true
   cloudflare_api_token:
     description: "Cloudflare API Token"
-    required: false
+    required: true
 
 outputs:
-  deploy_dir:
-    description: "Absolute path to the deployment artifacts"
-    value: ${{ steps.deploy.outputs.deploy_dir }}
   preview_url:
     description: "Preview URL"
     value: ${{ steps.deploy.outputs.preview_url }}
@@ -55,8 +45,8 @@ runs:
   using: "composite"
   steps:
     - run: |
-        mkdir -p ./.github/__tmp/fblog_system/deploy
-        cp -R "${ACTION_PATH}/.github/actions/deploy/." ./.github/__tmp/fblog_system/deploy/
+        mkdir -p ./.github/__tmp/fblog_system
+        cp -R "${ACTION_PATH}/.github/actions/deploy" ./.github/__tmp/fblog_system
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -66,8 +56,6 @@ runs:
       if: ${{ inputs.target == 'cloudflare_workers' }}
       with:
         working_dir: ${{ github.action_path }}
-        phase: ${{ inputs.phase }}
-        deploy_dir: ${{ inputs.deploy_dir }}
         preview_name: ${{ inputs.preview_name }}
         article_data_path: ${{ inputs.article_data_path }}
         user_data_path: ${{ inputs.user_data_path }}

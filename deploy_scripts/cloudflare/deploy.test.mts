@@ -6,8 +6,9 @@ import { join } from "node:path";
 import test from "node:test";
 
 test("split releases only enqueue a published diff and resume from the last accepted batch", t => {
-  const root = mkdtempSync(join(tmpdir(), "fblog-release-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const caller = mkdtempSync(join(tmpdir(), "fblog-release-"));
+  t.after(() => rmSync(caller, { recursive: true, force: true }));
+  const root = join(caller, "fblog_system");
   const scripts = join(root, "deploy_scripts/cloudflare");
   cpSync(import.meta.dirname, scripts, { recursive: true });
   const bin = join(root, "crates/cloudflare_workers/node_modules/.bin");
@@ -32,7 +33,7 @@ if (group === "r2" && verb === "put") appendFileSync(process.env.LOG, "saved");
 `, { mode: 0o755 });
 
   const log = join(root, "sent");
-  const output = join(root, ".fblog-deploy/production");
+  const output = join(caller, "artifacts/production");
   const articles = join(output, "site/dist/raw__/articles/ap");
   mkdirSync(articles, { recursive: true });
   mkdirSync(join(output, "build/worker"), { recursive: true });
@@ -43,9 +44,12 @@ if (group === "r2" && verb === "put") appendFileSync(process.env.LOG, "saved");
   }
 
   function run(phase: string, overrides: NodeJS.ProcessEnv = {}) {
-    return spawnSync(process.execPath, [join(scripts, "deploy.mts"), phase], {
-      cwd: root, encoding: "utf8",
-      env: { PATH: process.env.PATH, LOG: log, PROJECT_NAME: "blog", SITE_URL: "blog.test", ...overrides },
+    return spawnSync("./fblog_system/deploy_scripts/cloudflare/deploy.mts", [phase], {
+      cwd: caller, encoding: "utf8",
+      env: {
+        PATH: process.env.PATH, LOG: log, PROJECT_NAME: "blog", SITE_URL: "blog.test",
+        DEPLOY_DIR: "artifacts", ...overrides,
+      },
     });
   }
 

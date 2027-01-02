@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -21,10 +22,14 @@ const { values, positionals } = parseArgs({
   options: { "dry-run": { type: "boolean" }, help: { type: "boolean", short: "h" } },
 });
 if (values.help) {
-  console.log(`pnpm run deploy [all | prepare | release | <phase>...] [--dry-run]
+  console.log(`deploy.mts [all | prepare | release | <phase>...] [--dry-run]
   prepare: ${prepare.join(" ")}
   release: ${release.join(" ")}
-  all (default): prepare + release`);
+  all (default): prepare + release
+
+Set PROJECT_NAME and SITE_URL for the target, PREVIEW_NAME for a preview.
+build-site reads ARTICLE_DATA_PATH, USER_DATA_PATH, BUILD_DATA_PATH and PUBLIC_KEY_PATH.
+Relative input paths and DEPLOY_DIR are resolved from the caller's working directory.`);
   process.exit(0);
 }
 const preview = process.env.PREVIEW_NAME;
@@ -35,7 +40,7 @@ const phases = requested.flatMap(name => {
   if (name === "prepare") return prepare;
   if (name === "release") return release;
   if (name === "all") return all;
-  if (!all.includes(name)) throw new Error(`Unknown phase: ${name}. See pnpm run deploy --help`);
+  if (!all.includes(name)) throw new Error(`Unknown phase: ${name}. See deploy.mts --help`);
   return [name];
 }).filter(phase => {
   if (phase === "resources" || phase === "enqueue") return !preview && !dryRun;
@@ -192,7 +197,6 @@ try {
     console.log(`[deploy] ${phase} (${mode})`);
     commands[phase]();
   }
-  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `deploy_dir=${deployDir}\n`);
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }
