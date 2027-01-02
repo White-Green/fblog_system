@@ -6,4 +6,3 @@
 !/package.json
 !/cloudflare.config.ts
 !/wrangler.config.ts
-!/wrangler.toml
