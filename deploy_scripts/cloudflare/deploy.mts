@@ -1,20 +1,72 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
-  appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync,
+  appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync,
   rmSync, statSync, writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { constants, zstdCompressSync } from "node:zlib";
+import {
+  prepareResources, previousSnapshot, publish, saveSnapshot, sendEvents, workerDir,
+} from "./cloudflare.mts";
 import { diff, parseSnapshot, serializeSnapshot, snapshot } from "./snapshot.mts";
 
+const prepare = ["build-worker", "resources"];
+const release = ["build-site", "diff", "publish", "enqueue"];
+const all = [...prepare, ...release];
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: { "dry-run": { type: "boolean" }, help: { type: "boolean", short: "h" } },
+});
+if (values.help) {
+  console.log(`pnpm run deploy [all | prepare | release | <phase>...] [--dry-run]
+  prepare: ${prepare.join(" ")}
+  release: ${release.join(" ")}
+  all (default): prepare + release`);
+  process.exit(0);
+}
+const preview = process.env.PREVIEW_NAME;
+const mode = preview ? "preview" : "production";
+const dryRun = values["dry-run"] ?? false;
+const requested = positionals.length ? positionals : ["all"];
+const phases = requested.flatMap(name => {
+  if (name === "prepare") return prepare;
+  if (name === "release") return release;
+  if (name === "all") return all;
+  if (!all.includes(name)) throw new Error(`Unknown phase: ${name}. See pnpm run deploy --help`);
+  return [name];
+}).filter(phase => {
+  if (phase === "resources" || phase === "enqueue") return !preview && !dryRun;
+  if (phase === "diff") return !dryRun;
+  return true;
+});
+if (!phases.length) {
+  console.log("No applicable phases for this preview or dry-run.");
+  process.exit(0);
+}
+
 const root = resolve(import.meta.dirname, "../..");
-const workerDir = join(root, "crates/cloudflare_workers");
-const cf = join(workerDir, "node_modules/.bin/cf");
-const snapshotKey = "article_snapshot_zst";
-const { values } = parseArgs({ options: { "dry-run": { type: "boolean" } } });
+const deployDir = resolve(process.env.DEPLOY_DIR || join(root, ".fblog-deploy"));
+if (/[\r\n]/.test(deployDir)) throw new Error("Invalid DEPLOY_DIR");
+const output = join(deployDir, preview ? `preview-${encodeURIComponent(preview)}` : mode);
+mkdirSync(output, { recursive: true });
+const workDir = mkdtempSync(join(output, "tmp-"));
+const temporaryBuild = dryRun && phases.includes("publish");
+const worker = join(temporaryBuild && phases.includes("build-worker") ? workDir : output, "build");
+const entrypoint = join(worker, "worker/shim.mjs");
+// A dry-run of a release must not replace a pending production delivery.
+const site = join(temporaryBuild && phases.includes("build-site") ? workDir : output, "site");
+const assets = join(site, "dist");
+const eventsFile = join(site, "events.jsonl");
+const nextSnapshot = join(site, "next.zst");
+const stateFile = join(site, "delivery.json");
+
+const buildEnv = { ...process.env };
+for (const key of ["CLOUDFLARE_API_TOKEN", "CF_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID", "GITHUB_OUTPUT"]) {
+  delete buildEnv[key];
+}
 
 function required(name: string): string {
   const value = process.env[name];
@@ -28,133 +80,119 @@ function inputDirectory(name: string, fallback: string): string {
   return path;
 }
 
-function runCf(args: string[], env = process.env) {
-  execFileSync(cf, args, { cwd: workerDir, env, stdio: "inherit" });
+function siteUrl() {
+  const url = required("SITE_URL");
+  return `https://${new URL(/^https?:\/\//.test(url) ? url : `https://${url}`).hostname}`;
 }
 
-function cfJson<T>(...args: string[]): T {
-  return JSON.parse(execFileSync(cf, args, {
-    cwd: workerDir, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
-  }));
+function buildWorker() {
+  execFileSync(process.execPath, [join(import.meta.dirname, "build-worker.mts"), mode, worker],
+    { cwd: workerDir, env: buildEnv, stdio: "inherit" });
 }
 
-function previousSnapshot(bucket: string, workDir: string) {
-  const path = join(workDir, "previous.zst");
-  const file = openSync(path, "w");
-  try {
-    const result = spawnSync(cf, ["r2", "objects", "get", snapshotKey, "--bucket-name", bucket], {
-      cwd: workerDir, encoding: "utf8", stdio: ["ignore", file, "pipe"],
-    });
-    if (result.error) throw result.error;
-    if (result.status !== 0) {
-      // A missing bucket (10006) or object (10007) is expected on the first deploy.
-      if (result.stderr.includes("404 Not Found") && /\[(10006|10007)\]/.test(result.stderr)) {
-        return parseSnapshot("");
-      }
-      throw new Error(`Cannot read the previous snapshot: ${result.stderr}`);
-    }
-  } finally {
-    closeSync(file);
-  }
-  return parseSnapshot(zstdDecompressSync(readFileSync(path)).toString());
-}
-
-function migrateDatabase(name: string) {
-  type Database = { name: string; uuid: string };
-  const existing = cfJson<Database[]>("d1", "list", "--name", name).find(db => db.name === name);
-  const db = existing ?? cfJson<Database>("d1", "create", "--name", name);
-  runCf(["d1", "migrations", "apply", db.uuid]);
-}
-
-function queueId(name: string): string {
-  type Queue = { queue_name: string; queue_id: string };
-  for (let page = 1; ; page++) {
-    const queues = cfJson<Queue[]>("queues", "list", "--per-page", "100", "--page", String(page));
-    const match = queues.find(queue => queue.queue_name === name);
-    if (match) return match.queue_id;
-    if (queues.length < 100) throw new Error(`Queue not found: ${name}`);
-  }
-}
-
-function deploy(workDir: string) {
-  const project = required("PROJECT_NAME");
-  const site = required("SITE_URL");
+function buildSite() {
   const publicKey = resolve(required("PUBLIC_KEY_PATH"));
   if (!statSync(publicKey).isFile()) throw new Error(`Expected a public key file: ${publicKey}`);
-  const articles = inputDirectory("ARTICLE_DATA_PATH", "contents/articles");
-  const users = inputDirectory("USER_DATA_PATH", "contents/users");
   const publicDir = inputDirectory("BUILD_DATA_PATH", "public");
-  const preview = process.env.PREVIEW_NAME;
-  const mode = preview ? "preview" : "production";
-  const assetsDir = join(workDir, "dist");
-  const buildEnv: NodeJS.ProcessEnv = {
-    ...process.env,
-    SITE_URL: `https://${new URL(/^https?:\/\//.test(site) ? site : `https://${site}`).hostname}`,
+  const env = {
+    ...buildEnv,
+    SITE_URL: siteUrl(),
     PUBLIC_KEY_FILE: publicKey,
-    FBLOG_ARTICLES_URL: pathToFileURL(articles).href,
-    FBLOG_USERS_URL: pathToFileURL(users).href,
-    FBLOG_ASSETS_DIR: assetsDir,
+    FBLOG_ARTICLES_URL: pathToFileURL(inputDirectory("ARTICLE_DATA_PATH", "contents/articles")).href,
+    FBLOG_USERS_URL: pathToFileURL(inputDirectory("USER_DATA_PATH", "contents/users")).href,
   };
-  for (const key of ["CLOUDFLARE_API_TOKEN", "CF_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID", "GITHUB_OUTPUT"]) {
-    delete buildEnv[key];
-  }
-  const buildOptions = { cwd: root, env: buildEnv, stdio: "inherit" } as const;
-  execFileSync("pnpm", ["install", "--frozen-lockfile", "--yes"], buildOptions);
-  execFileSync(process.execPath, [join(import.meta.dirname, "build-site.mts"), workDir, publicDir, mode], buildOptions);
-  runCf(["build", "--mode", mode], buildEnv);
-
-  const upload = preview ? ["workers", "versions", "create", "--preview-alias", preview] : ["deploy"];
-  upload.push("--mode", mode, "--prebuilt");
-  if (values["dry-run"]) {
-    runCf([...upload, "--dry-run"], buildEnv);
-    return;
-  }
-
-  const bucket = `${project}-blog-bucket`;
-  const articleDir = join(assetsDir, "raw__/articles/ap");
-  mkdirSync(articleDir, { recursive: true });
-  const current = snapshot(articleDir);
-  const events = diff(previousSnapshot(bucket, workDir), current);
-  const eventsFile = join(root, "events.jsonl");
-  writeFileSync(eventsFile, events.map(event => JSON.stringify(event) + "\n").join(""));
-  console.log(`${events.length} article event(s): ${eventsFile}`);
-
-  if (preview) {
-    const report = join(workDir, "version.ndjson");
-    runCf(upload, { ...process.env, WRANGLER_OUTPUT_FILE_PATH: report });
-    const version = readFileSync(report, "utf8").trim().split("\n")
-      .map(line => JSON.parse(line)).find(entry => entry.type === "version-upload");
-    const url = version?.preview_alias_url;
-    if (typeof url !== "string" || !url.startsWith("https://") || /[\r\n]/.test(url)) {
-      throw new Error("cf did not return a preview alias URL");
-    }
-    console.log(`Preview: ${url}`);
-    if (process.env.GITHUB_OUTPUT) {
-      appendFileSync(process.env.GITHUB_OUTPUT, `preview_url=${url}\nevents_jsonl=${eventsFile}\n`);
-    }
-    return;
-  }
-
-  migrateDatabase(`${project}-blog-db`);
-  runCf(upload);
-  if (events.length) {
-    const id = queueId(`${project}-job-queue`);
-    for (let i = 0; i < events.length; i += 50) {
-      const messages = events.slice(i, i + 50).map(body => ({ body, content_type: "json" }));
-      runCf(["queues", "messages", "bulk-push", "--queue-id", id, "--messages", JSON.stringify(messages)]);
-    }
-  }
-  // Only advance the snapshot once every event batch has been accepted.
-  const file = join(workDir, "next.zst");
-  writeFileSync(file, zstdCompressSync(serializeSnapshot(current), {
-    params: { [constants.ZSTD_c_compressionLevel]: 19 },
-  }));
-  runCf(["r2", "objects", "put", snapshotKey, "--bucket-name", bucket, "--file", file]);
+  execFileSync(process.execPath, [join(import.meta.dirname, "build-site.mts"), workDir, publicDir, mode],
+    { cwd: root, env, stdio: "inherit" });
+  // A new site invalidates the previous diff and publication receipt together.
+  rmSync(site, { recursive: true, force: true });
+  mkdirSync(site);
+  renameSync(join(workDir, "dist"), assets);
+  writeFileSync(join(site, "url"), env.SITE_URL);
 }
 
-const workDir = mkdtempSync(join(tmpdir(), "fblog-deploy-"));
+type Delivery = { project: string; account: string; base: string; published: boolean; sent: number };
+const account = process.env.CLOUDFLARE_ACCOUNT_ID || process.env.CF_ACCOUNT_ID || "";
+
+function saveDelivery(state: Delivery) {
+  const temporary = join(workDir, "delivery.json");
+  writeFileSync(temporary, JSON.stringify(state));
+  renameSync(temporary, stateFile);
+}
+
+function readDelivery(): Delivery {
+  const state: Delivery = JSON.parse(readFileSync(stateFile, "utf8"));
+  if (state.project !== required("PROJECT_NAME") || state.account !== account) {
+    throw new Error("The article diff belongs to a different Cloudflare account or project.");
+  }
+  return state;
+}
+
+function hash(tsv: string) {
+  return createHash("sha256").update(tsv).digest("hex");
+}
+
+function calculateDiff() {
+  if (!existsSync(assets)) throw new Error("Run build-site before diff.");
+  const project = required("PROJECT_NAME");
+  const articleDir = join(assets, "raw__/articles/ap");
+  mkdirSync(articleDir, { recursive: true });
+  const current = snapshot(articleDir);
+  const before = previousSnapshot(project, workDir);
+  const events = diff(parseSnapshot(before), current);
+  rmSync(stateFile, { force: true });
+  writeFileSync(eventsFile, events.map(event => JSON.stringify(event) + "\n").join(""));
+  writeFileSync(nextSnapshot, zstdCompressSync(serializeSnapshot(current), {
+    params: { [constants.ZSTD_c_compressionLevel]: 19 },
+  }));
+  saveDelivery({ project, account, base: hash(before), published: false, sent: 0 });
+  console.log(`${events.length} article event(s): ${eventsFile}`);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `events_jsonl=${eventsFile}\n`);
+}
+
+function publishSite() {
+  required("PROJECT_NAME");
+  if (!existsSync(entrypoint)) throw new Error("Run build-worker before publish.");
+  if (!existsSync(assets)) throw new Error("Run build-site before publish.");
+  if (readFileSync(join(site, "url"), "utf8") !== siteUrl()) {
+    throw new Error("SITE_URL changed. Run build-site again.");
+  }
+  const delivery = !dryRun && existsSync(stateFile) ? readDelivery() : undefined;
+  publish(workDir, { ...buildEnv, FBLOG_ASSETS_DIR: assets, FBLOG_WORKER_ENTRYPOINT: entrypoint }, dryRun);
+  if (delivery && !preview) saveDelivery({ ...delivery, published: true });
+}
+
+function enqueue() {
+  if (!existsSync(stateFile)) throw new Error("Run diff and publish before enqueue.");
+  const state = readDelivery();
+  if (!state.published) throw new Error("Run publish successfully before enqueue.");
+  if (hash(previousSnapshot(state.project, workDir)) !== state.base) {
+    throw new Error("The R2 snapshot has changed since diff. Refusing to enqueue stale events.");
+  }
+  const events = readFileSync(eventsFile, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+  sendEvents(state.project, events, state.sent, sent => saveDelivery({ ...state, sent }));
+  saveSnapshot(state.project, nextSnapshot);
+  rmSync(stateFile);
+}
+
+const commands: Record<string, () => void> = {
+  "build-worker": buildWorker,
+  resources: () => prepareResources(required("PROJECT_NAME")),
+  "build-site": buildSite,
+  diff: calculateDiff,
+  publish: publishSite,
+  enqueue,
+};
+
 try {
-  deploy(workDir);
+  const needsCf = phases.some(phase => phase !== "build-worker" && phase !== "build-site");
+  if (phases.includes("build-site") || (needsCf && !existsSync(join(workerDir, "node_modules/.bin/cf")))) {
+    execFileSync("pnpm", ["install", "--frozen-lockfile", "--yes"], { cwd: root, env: buildEnv, stdio: "inherit" });
+  }
+  for (const phase of phases) {
+    console.log(`[deploy] ${phase} (${mode})`);
+    commands[phase]();
+  }
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `deploy_dir=${deployDir}\n`);
 } finally {
   rmSync(workDir, { recursive: true, force: true });
 }

@@ -6,7 +6,7 @@ export default defineConfig(({ mode }) => {
 
   const worker = {
     name,
-    entrypoint: "./build/worker/shim.mjs",
+    entrypoint: process.env.FBLOG_WORKER_ENTRYPOINT ?? "./build/worker/shim.mjs",
     compatibilityDate: "2025-06-07",
     workersDev: false,
     previewUrls: true,

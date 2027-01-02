@@ -4,35 +4,45 @@ inputs:
   working_dir:
     required: true
     type: string
+  phase:
+    description: "all, prepare, release, resources, build-worker, build-site, diff, publish or enqueue"
+    required: false
+    default: "all"
+  deploy_dir:
+    description: "Directory for sharing build artifacts and article changes between phases"
+    required: false
   preview_name:
     required: false
     type: string
   article_data_path:
-    required: true
+    required: false
     type: string
   user_data_path:
-    required: true
+    required: false
     type: string
   build_data_path:
-    required: true
+    required: false
     type: string
   project_name:
-    required: true
+    required: false
     type: string
   site_url:
-    required: true
+    required: false
     type: string
   public_key_path:
-    required: true
+    required: false
     type: string
   cloudflare_account_id:
-    required: true
+    required: false
     type: string
   cloudflare_api_token:
-    required: true
+    required: false
     type: string
 
 outputs:
+  deploy_dir:
+    description: "Absolute path to the deployment artifacts"
+    value: ${{ steps.deploy.outputs.deploy_dir }}
   preview_url:
     description: "Preview URL"
     value: ${{ steps.deploy.outputs.preview_url }}
@@ -54,6 +64,8 @@ runs:
       run: corepack enable
 
     - name: Setup Rust
+      id: rust
+      if: inputs.phase == 'all' || inputs.phase == 'prepare' || inputs.phase == 'build-worker'
       uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
       with:
         toolchain: stable
@@ -61,6 +73,7 @@ runs:
 
     - id: worker_build
       name: Load worker-build version
+      if: steps.rust.outcome == 'success'
       working-directory: ${{ inputs.working_dir }}
       shell: bash
       run: |
@@ -70,6 +83,7 @@ runs:
 
     - id: worker_build_binary_cache
       name: Restore worker-build cache
+      if: steps.rust.outcome == 'success'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: fblog_system-cargo_install-worker-build-${{ steps.worker_build.outputs.version }}
@@ -78,13 +92,14 @@ runs:
     - name: Install worker-build
       shell: bash
       working-directory: ${{ inputs.working_dir }}
-      if: steps.worker_build_binary_cache.outputs.cache-hit != 'true'
+      if: steps.rust.outcome == 'success' && steps.worker_build_binary_cache.outputs.cache-hit != 'true'
       env:
         WORKER_BUILD_VERSION: ${{ steps.worker_build.outputs.version }}
       run: |
         cargo install --locked "worker-build@${WORKER_BUILD_VERSION}" --force
 
     - name: Compute build-cache key
+      if: steps.rust.outcome == 'success'
       id: build_key
       working-directory: ${{ inputs.working_dir }}
       shell: bash
@@ -92,21 +107,25 @@ runs:
         echo "cargo_lock_hash=$(sha256sum "Cargo.lock" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
     - name: Restore build cache
+      if: steps.rust.outcome == 'success'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: fblog_system-build_cache-${{ steps.build_key.outputs.cargo_lock_hash }}
         path: /tmp/fblog_system_build_cache
 
     - name: Load build cache
+      if: steps.rust.outcome == 'success'
       shell: bash
       working-directory: ${{ inputs.working_dir }}
       run: mv /tmp/fblog_system_build_cache ./target || true
 
     - id: deploy
-      name: Deploy site and Worker
+      name: Run deployment phase
       shell: bash
       working-directory: ${{ inputs.working_dir }}
       env:
+        PHASE: ${{ inputs.phase }}
+        DEPLOY_DIR: ${{ inputs.deploy_dir }}
         ARTICLE_DATA_PATH: ${{ inputs.article_data_path }}
         USER_DATA_PATH: ${{ inputs.user_data_path }}
         BUILD_DATA_PATH: ${{ inputs.build_data_path }}
@@ -116,9 +135,10 @@ runs:
         PREVIEW_NAME: ${{ inputs.preview_name }}
         CLOUDFLARE_ACCOUNT_ID: ${{ inputs.cloudflare_account_id }}
         CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare_api_token }}
-      run: pnpm run deploy
+      run: pnpm run deploy "$PHASE"
 
     - name: Save build cache
+      if: steps.rust.outcome == 'success'
       shell: bash
       working-directory: ${{ inputs.working_dir }}
       run: mv ./target /tmp/fblog_system_build_cache
